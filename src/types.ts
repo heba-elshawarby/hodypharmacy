@@ -213,7 +213,7 @@ export interface AiChatMessage {
   matchedProducts?: AiProductSnapshot[];
   attachmentLabel?: string;
   filterMode?: string;
-  actionHint?: 'auto_assign_images';
+  actionHint?: 'auto_assign_images' | 'fetch_real_images';
 }
 
 export interface AiChatResponse {
@@ -229,7 +229,7 @@ export interface AiChatResponse {
   blockedActions?: string[];
   matchedProducts?: AiProductSnapshot[];
   filterMode?: string;
-  actionHint?: 'auto_assign_images';
+  actionHint?: 'auto_assign_images' | 'fetch_real_images';
   error?: string;
 }
 

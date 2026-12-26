@@ -1776,5 +1776,39 @@ export async function sendAdminAiChatMessage(payload: {
   return data as AiChatResponse;
 }
 
+export interface FetchRealImageResult {
+  item_key: string;
+  name_ar: string;
+  status: 'updated' | 'not_found' | 'error';
+  image_url?: string;
+  title?: string;
+  message?: string;
+}
+
+export async function fetchRealMedicineImagesBatch(payload: {
+  items: Array<{ item_key: string; name_ar: string; name_en?: string }>;
+  saveToSupabase?: boolean;
+  adminRole?: 'owner' | 'pharmacist';
+}): Promise<{
+  success: boolean;
+  results: FetchRealImageResult[];
+  updatedCount: number;
+}> {
+  const res = await fetch(resolveApiUrl('/api/admin-ai/fetch-images'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Role': payload.adminRole || 'owner'
+    },
+    body: JSON.stringify({
+      items: payload.items,
+      saveToSupabase: payload.saveToSupabase !== false
+    })
+  });
+
+  const data = await parseApiJsonOrThrow(res, 'تعذر جلب صور المنتجات');
+  return data as { success: boolean; results: FetchRealImageResult[]; updatedCount: number };
+}
+
 
 

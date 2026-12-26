@@ -32,6 +32,12 @@
   force = true
 
 [[redirects]]
+  from = "/api/admin-ai/fetch-images"
+  to = "/.netlify/functions/admin-ai-fetch-images"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200

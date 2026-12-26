@@ -1707,8 +1707,19 @@ app.post('/api/admin-ai/chat', async (req, res) => {
       return out;
     };
 
-    const missingImgRows = liveRows.filter((r) => !r.image_data_url || String(r.image_data_url).trim().length < 8);
-    const missingImgCount = pickCleanRows(missingImgRows, 5000).length;
+    const emptyImgRows = liveRows.filter((r) => !r.image_data_url || String(r.image_data_url).trim().length < 8);
+    const genericUnsplashRows = liveRows.filter((r) => String(r.image_data_url || '').includes('unsplash.com'));
+    const realCustomImgRows = liveRows.filter(
+      (r) =>
+        r.image_data_url &&
+        String(r.image_data_url).trim().length >= 8 &&
+        !String(r.image_data_url).includes('unsplash.com')
+    );
+    const needsRealImgRows = [...emptyImgRows, ...genericUnsplashRows];
+    const emptyImgCount = pickCleanRows(emptyImgRows, 5000).length;
+    const genericUnsplashCount = pickCleanRows(genericUnsplashRows, 5000).length;
+    const realCustomImgCount = pickCleanRows(realCustomImgRows, 5000).length;
+    const missingImgRows = emptyImgRows.length > 0 ? emptyImgRows : genericUnsplashRows;
 
     // Collect candidate matches for the user's message so Gemini answers with real prices/quantities
     const queryTokens = normAr(message)
@@ -1734,7 +1745,7 @@ app.post('/api/admin-ai/chat', async (req, res) => {
       ? pendingOps.map((p: any) => `- [${p.action}] ${p.name_ar} | سعر: ${p.price ?? '-'} | كمية: ${p.qty1 ?? '-'} | حالة: ${p.status}`).join('\n')
       : 'لا توجد عمليات معلقة حالياً.';
 
-    const systemInstruction = `أنت المساعد الذكي لصاحب «صيدلية د. هبه الشواربي» — تتحدث باللغة العربية الواضحة والودودة (بأسلوب ChatGPT عملي وسريع يفهم العامية المصرية والفصحى).
+    const systemInstruction = `أنت المساعد الذكي لصاحب «صيدلية د. هبه الشواربي» — تتحدث باللغة العربية الواضحة والودودة (بأسلوب عملي ومباشر يفهم العامية المصرية والفصحى).
 
 قدراتك الفعلية داخل نظام الصيدلية:
 1. الإجابة على الأسئلة والاستعلامات عن المخزون والأسعار والكميات والنواقص باستخدام الأرقام الحقيقية المرفقة من Supabase.
@@ -1744,28 +1755,31 @@ app.post('/api/admin-ai/chat', async (req, res) => {
    - "update_qty": تعديل كمية منتج.
    - "update_image": إضافة/تغيير رابط صورة منتج.
    - "update": تعديل أكثر من حقل معاً.
-3. **تعيين صور تلقائي لجميع الأصناف التي بدون صورة مباشرة وحفظها في Supabase**: عندما يطلب المدير إضافة/تعيين/إكمال صور للأصناف التي ليس لها صور، ضع intent = "auto_assign_images" و filterMode = "missing_image"، واكتب في reply باختصار وحماس إنك هتنفذ تعيين وحفظ الصور الصيدلانية المناسبة لكل الأصناف الناقصة فوراً. **لا تقل أبداً إنك لا تستطيع فعل ذلك أو إنك مساعد نصي فقط.**
-4. تأكيد أو إلغاء العمليات المعلقة عند قول المدير مثلاً «تمام نفّذ» أو «موافق» أو «احفظ» (intent = "confirm_pending") أو «إلغاء» / «بلاش» (intent = "cancel_pending").
-5. فهم التعديلات اللاحقة بالاعتماد على سياق المحادثة السابقة (مثلاً لو قال «خليه 60 بدل 45»).
+3. **جلب صور العلب الحقيقية تلقائياً** (intent = "fetch_real_images"): المساعد الآن مزود بمحرك بحث تلقائي يجلب صور علب الأدوية المصرية الحقيقية من الإنترنت دفعةً تلو الأخرى ويحفظها مباشرة في Supabase (مع التحقق من تطابق الاسم وتجاهل النتائج الخاطئة، ودون المساس بـ ${realCustomImgCount} صورة حقيقية محفوظة مسبقاً). استخدم intent = "fetch_real_images" عندما يطلب المدير جلب/إضافة/البحث عن الصور الحقيقية للأصناف تلقائياً أو بسرعة.
+4. **صور عامة افتراضية حسب الشكل الدوائي** (intent = "auto_assign_images"): استخدم هذا الـ intent **فقط** إذا طلب المدير صراحةً وضع صور عامة/افتراضية/مؤقتة حسب الشكل الدوائي.
+5. تأكيد أو إلغاء العمليات المعلقة عند قول المدير مثلاً «تمام نفّذ» أو «موافق» أو «احفظ» (intent = "confirm_pending") أو «إلغاء» / «بلاش» (intent = "cancel_pending").
+6. فهم التعديلات اللاحقة بالاعتماد على سياق المحادثة السابقة (مثلاً لو قال «خليه 60 بدل 45»).
 
-قواعد أمان صارمة جداً:
-- ممنوع منعاً باتاً حذف المنتجات أو تعديل إعدادات الموقع أو كلمات المرور أو الشعار. إذا طلب المدير ذلك، ارفض بأدب داخل reply وأضف السبب في blockedActions ولا تضع أي عملية حذف في operations.
+قواعد أمان وأسلوب صارمة:
+- ممنوع منعاً باتاً حذف المنتجات أو تعديل إعدادات الموقع أو كلمات المرور أو الشعار.
+- ممنوع تكرار نفس الرد الآلي أو الاعتذار المبتذل؛ لو المدير يسأل كيف يُدخل الصور بسرعة، وجّهه أو شغّل له جلب صور العلب الحقيقية تلقائياً (intent = "fetch_real_images").
 - في وضع التنفيذ الحالي (${mode === 'auto' ? 'تنفيذ تلقائي فوري' : 'معاينة قبل الحفظ'}):
-  * لو الوضع auto: اكتب في reply أنك نفّذت/ستنفّذ المطلوب مباشرة بأسلوب واضح وطبيعي (الخادم سينفّذ فوراً ويضيف نتيجة الحفظ الحقيقية).
-  * لو الوضع preview: اكتب في reply باختصار ما فهمته وأنك عرضت له جدول المراجعة ليضغط «نفّذ الآن» أو يرد بـ «نفذ».
-- عند سؤال عن منتج أو نواقص أو عدد أصناف، استخدم الأرقام والأسماء الحقيقية المرفقة فقط ولا تخترع بيانات غير موجودة.
-- إذا سأل عن النواقص، ضع filterMode = "low_stock" أو "out_of_stock" أو "missing_image" إن كان مناسباً ليظهر له النظام بطاقات المنتجات.
-- انسخ روابط الصور بدقة تامة (http/https فقط). حوّل الأرقام العربية إلى إنجليزية.`;
+  * لو الوضع auto: نفّذ الأوامر المحددة فوراً.
+  * لو الوضع preview: اعرض جدول المراجعة قبل الحفظ.
+- استخدم الأرقام الحقيقية المرفقة فقط ولا تخترع بيانات أو روابط صور.`;
 
-    const contextPayload = `إحصائيات المخزون الحية من Supabase الآن:
-- إجمالي الأصناف: ${totalCount}
+    const contextPayload = `إحصائيات المخزون والصور الحقيقية من Supabase الآن:
+- إجمالي الصفوف: ${totalCount}
 - المتوفر في المخزون: ${inStockRows.length}
 - غير متوفر (كمية صفر): ${outOfStockCount}
 - كمية قليلة (1-2 علبة): ${lowStockRows.length}
-- بدون صورة مخصصة: ${missingImgCount}
+- أصناف بصور حقيقية مخصصة: ${realCustomImgCount} (صفوف: ${realCustomImgRows.length})
+- أصناف بصورة عامة مؤقتة (unsplash): ${genericUnsplashCount} (صفوف: ${genericUnsplashRows.length})
+- أصناف فارغة تماماً بدون أي رابط صورة: ${emptyImgCount} (صفوف: ${emptyImgRows.length})
+- إجمالي الأصناف التي تحتاج صور علب حقيقية: ${needsRealImgRows.length} صف
 ${lowStockRows.length > 0 ? `أمثلة للأصناف القليلة: ${lowStockRows.slice(0, 6).map((r) => `${r.name_ar} (${r.qty1})`).join('، ')}` : ''}
 
-${matchedForContext.length > 0 ? `أصناف مطابقة لرسالة المدير:\n${matchedForContext.slice(0, 10).map((m) => `- ${m.name_ar} | سعر: ${m.price} ج.م | كمية: ${m.qty1} ${m.unit1} | صورة: ${m.image_data_url ? 'موجودة' : 'غير موجودة'}`).join('\n')}` : ''}
+${matchedForContext.length > 0 ? `أصناف مطابقة لرسالة المدير:\n${matchedForContext.slice(0, 10).map((m) => `- ${m.name_ar} | سعر: ${m.price} ج.م | كمية: ${m.qty1} ${m.unit1} | صورة: ${m.image_data_url ? (String(m.image_data_url).includes('unsplash.com') ? 'صورة عامة مؤقتة' : 'مخصصة حقيقية') : 'فارغة'}`).join('\n')}` : ''}
 
 العمليات المعلقة حالياً بانتظار موافقة المدير:
 ${pendingContextText}
@@ -1884,16 +1898,13 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
       );
     }
 
-    const rawIntent = String(parsed.intent || 'chat').trim();
+    const intent = String(parsed.intent || 'chat').trim();
     let filterMode = String(parsed.filterMode || 'none').trim();
-    const wantsAutoImages =
-      rawIntent === 'auto_assign_images' ||
-      (!/http/i.test(message) &&
-        /(?:ضيف|أضف|اضف|حط|كمّل|كمل|زوّد|زود|عيّن|عين|اعمل|اربط|حطّ).*صور.*(?:ناقص|ملهاش|مالهاش|بدون|فاضي|كل)/i.test(message)) ||
-      /(?:صور تلقائي|تعيين صور|اكمل الصور|أكمل الصور)/i.test(message);
+    const isExplicitGenericAutoImg =
+      intent === 'auto_assign_images' &&
+      !/(?:صح|حقيقي|حقيقية|فعلي|علب|لازم|متخلف|عبط|زعل|مش قادر|تبدل)/i.test(message);
 
-    const intent = wantsAutoImages ? 'auto_assign_images' : rawIntent;
-    if (wantsAutoImages) filterMode = 'missing_image';
+    if (isExplicitGenericAutoImg) filterMode = 'missing_image';
 
     // Prepare clean deduplicated product cards for query responses
     let queryProducts: any[] = [];
@@ -1910,10 +1921,24 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
       queryProducts = matchedForContext.slice(0, 8);
     }
 
-    if (wantsAutoImages) {
+    if (intent === 'fetch_real_images') {
       return res.json({
         success: true,
-        reply: 'تمام! جاري الآن تعيين صور صيدلانية مناسبة تلقائياً لكل الأصناف اللي ملهاش صور وحفظها مباشرة في Supabase...',
+        reply: `تمام! بدأت الآن جلب صور العلب الحقيقية تلقائياً من الإنترنت لـ ${needsRealImgRows.length} صف يحتاج صورة حقيقية (مع الحفاظ التام على ${realCustomImgRows.length} صورة محفوظة عندك وتجاهل أي نتيجة غير مطابقة للاسم). تابع شريط التقدم بالأسفل ويمكنك الإيقاف في أي لحظة.`,
+        intent: 'fetch_real_images',
+        filterMode: 'missing_image',
+        actionHint: 'fetch_real_images',
+        executed: false,
+        blockedActions,
+        logs: newBlockedLogs,
+        matchedProducts: []
+      });
+    }
+
+    if (isExplicitGenericAutoImg) {
+      return res.json({
+        success: true,
+        reply: 'تمام! هعين صور عامة حسب الشكل الدوائي (أقراص/شراب/كريم...) للأصناف اللي خانة صورتها فاضية في Supabase، وبعدها تقدر تستبدل أي صنف بصورة العلبة الحقيقية من الكروت أو عبر زر «جلب صور العلب الحقيقية تلقائياً».',
         intent: 'auto_assign_images',
         filterMode: 'missing_image',
         actionHint: 'auto_assign_images',
@@ -2021,6 +2046,237 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
       success: false,
       error: error?.message || 'حدث خطأ في المساعد الذكي.'
     });
+  }
+});
+
+// Real Egyptian medicine box photo batch fetcher (uses same DuckDuckGo engine as Netlify function)
+const GENERIC_MED_TOKENS = new Set([
+  'tab', 'tabs', 'tablet', 'tablets', 'cap', 'caps', 'capsule', 'capsules',
+  'syp', 'syrup', 'susp', 'suspension', 'drop', 'drops', 'amp', 'amps', 'ampoule',
+  'vial', 'inj', 'injection', 'cream', 'cr', 'oint', 'ointment', 'gel', 'lotion',
+  'spray', 'spr', 'sachet', 'sachets', 'supp', 'suppository', 'soap', 'shampoo',
+  'wash', 'oil', 'serum', 'powder', 'sol', 'solution', 'pack', 'box', 'bottle',
+  'extra', 'plus', 'forte', 'sr', 'xr', 'er', 'mr', 'od', 'ds', 'max', 'new', 'care',
+  'mg', 'gm', 'g', 'ml', 'mcg', 'iu', 'f', 'm', 's', 'h', 'p', 'c',
+  'قرص', 'اقراص', 'قراص', 'كبسول', 'كبسوله', 'كبسولات', 'شراب', 'معلق', 'نقط',
+  'امبول', 'امبولات', 'فيال', 'حقن', 'حقنه', 'كريم', 'مرهم', 'جل', 'لوشن', 'بخاخ',
+  'اسبراي', 'فوار', 'اكياس', 'كيس', 'لبوس', 'تحاميل', 'صابون', 'شامبو', 'غسول',
+  'زيت', 'سيروم', 'بودره', 'محلول', 'علبه', 'عبوه', 'مجم', 'ملجم', 'جم', 'جرام',
+  'مل', 'ملي', 'سم', 'وحدة', 'دواء', 'مصر', 'سعر', 'جديد', 'اطفال', 'كبار',
+  'اكسترا', 'بلس', 'فورت', 'ماكس', 'مركز', 'سريع'
+]);
+
+const REJECT_IMAGE_TITLE_RE =
+  /(?:shutterstock|istockphoto|alamy|freepik|vecteezy|dreamstime|123rf|gettyimages|vector|clipart|wallpaper|porsche|automobile|recipe|cartoon)/i;
+
+function stripArDefinite(token: string): string {
+  if (/^[\u0600-\u06FF]+$/.test(token) && token.length >= 5 && token.startsWith('ال')) {
+    return token.slice(2);
+  }
+  return token;
+}
+
+function extractBrandTokens(nameAr: string, nameEn?: string): string[] {
+  const combined: string[] = [];
+  for (const raw of [nameAr, nameEn || '']) {
+    const cleaned = normAr(raw);
+    if (!cleaned) continue;
+    const parts = cleaned.split(' ').filter((p) => {
+      if (p.length < 3 || /^\d+$/.test(p)) return false;
+      const base = stripArDefinite(p);
+      return !GENERIC_MED_TOKENS.has(p) && !GENERIC_MED_TOKENS.has(base);
+    });
+    for (const p of parts) {
+      const base = stripArDefinite(p);
+      if (!combined.includes(base)) combined.push(base);
+    }
+  }
+  return combined;
+}
+
+function isReadableMedicineName(nameAr: string, nameEn?: string): boolean {
+  const sample = `${nameAr || ''} ${nameEn || ''}`.trim();
+  if (sample.length < 3) return false;
+  if (/[!|)]/.test(nameAr) && !/[\u0600-\u06FF]/.test(nameAr)) return false;
+  return extractBrandTokens(nameAr, nameEn).length > 0;
+}
+
+function decodeURIComponentSafe(val: string): string {
+  try { return decodeURIComponent(val); } catch { return val; }
+}
+
+const DOSAGE_CONFLICTS: Array<{ want: RegExp; reject: RegExp }> = [
+  {
+    want: /(?:syrup|syp|susp|شراب|معلق)/i,
+    reject: /(?:vaseline|petroleum\s*jelly|فازلين|cream|ointment|كريم|مرهم|soap|صابون|shampoo|شامبو|injection|ampoule|حقن|امبول)/i
+  },
+  {
+    want: /(?:tab|tabs|tablet|cap|caps|capsule|اقراص|قرص|كبسول)/i,
+    reject: /(?:vaseline|petroleum\s*jelly|فازلين|shampoo|شامبو|soap|صابون|lotion|لوشن|syrup|شراب)/i
+  },
+  {
+    want: /(?:cream|oint|gel|كريم|مرهم|جل)/i,
+    reject: /(?:syrup|شراب|tablet|tablets|اقراص|قرص|injection|ampoule|حقن|امبول|capsule|كبسول)/i
+  },
+  {
+    want: /(?:amp|vial|inj|امبول|فيال|حقن)/i,
+    reject: /(?:vaseline|فازلين|shampoo|شامبو|soap|صابون|syrup|شراب|cream|كريم)/i
+  }
+];
+
+function hasDosageFormConflict(productFullName: string, resultTitle: string): boolean {
+  for (const rule of DOSAGE_CONFLICTS) {
+    if (rule.want.test(productFullName) && rule.reject.test(resultTitle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesMedicineTitle(brandTokens: string[], resultTitle: string, resultUrl: string, productFullName: string): boolean {
+  if (brandTokens.length === 0) return false;
+  if (REJECT_IMAGE_TITLE_RE.test(resultTitle) || REJECT_IMAGE_TITLE_RE.test(resultUrl)) return false;
+  if (hasDosageFormConflict(productFullName, resultTitle)) return false;
+  const allWords = new Set([
+    ...normAr(resultTitle).split(' ').map(stripArDefinite).filter(Boolean),
+    ...normAr(decodeURIComponentSafe(resultUrl)).split(' ').map(stripArDefinite).filter(Boolean)
+  ]);
+  const primary = brandTokens[0];
+  if (primary && allWords.has(primary)) return true;
+  for (const tok of brandTokens.slice(1)) {
+    if (tok.length >= 4 && allWords.has(tok)) return true;
+  }
+  return false;
+}
+
+async function fetchUrlWithTimeout(url: string, init: RequestInit, timeoutMs = 5500): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function searchRealMedicineBoxImage(nameAr: string, nameEn?: string): Promise<{ imageUrl: string; title: string } | null> {
+  if (!isReadableMedicineName(nameAr, nameEn)) return null;
+  const brandTokens = extractBrandTokens(nameAr, nameEn);
+  const productFullName = `${nameAr || ''} ${nameEn || ''}`.trim();
+  const cleanEn = String(nameEn || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleanAr = String(nameAr || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+  const arLetters = (cleanAr.match(/[\u0600-\u06FF]/g) || []).length;
+  const baseName = arLetters >= 3 ? cleanAr : (cleanEn || cleanAr);
+  const queries = [`${baseName} دواء مصر`];
+  if (cleanEn && cleanEn.length >= 3 && !queries[0].toLowerCase().includes(cleanEn.toLowerCase())) {
+    queries.push(`${cleanEn} egypt medicine box`);
+  }
+  const uaHeaders = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept-Language': 'ar-EG,ar;q=0.9,en;q=0.8'
+  };
+  for (const query of queries) {
+    try {
+      const pageRes = await fetchUrlWithTimeout(
+        `https://duckduckgo.com/?q=${encodeURIComponent(query)}&iax=images&ia=images`,
+        { headers: uaHeaders }
+      );
+      if (!pageRes.ok) continue;
+      const html = await pageRes.text();
+      const vqd = (html.match(/vqd=(?:'|")?([0-9-]+)(?:'|")?/) || html.match(/vqd\s*[:=]\s*['"]([0-9-]+)['"]/))?.[1];
+      if (!vqd) continue;
+      const jsonRes = await fetchUrlWithTimeout(
+        `https://duckduckgo.com/i.js?l=wt-wt&o=json&q=${encodeURIComponent(query)}&vqd=${encodeURIComponent(vqd)}&f=,,,&p=1`,
+        { headers: { ...uaHeaders, Referer: 'https://duckduckgo.com/', Accept: 'application/json, text/javascript, */*; q=0.01' } }
+      );
+      if (!jsonRes.ok) continue;
+      const data: any = await jsonRes.json().catch(() => null);
+      const results = Array.isArray(data?.results) ? data.results.slice(0, 12) : [];
+      for (const item of results) {
+        const title = String(item?.title || '').trim();
+        const rawUrl = String(item?.url || item?.image || '').trim();
+        const thumb = String(item?.thumbnail || '').trim();
+        if (!thumb || !thumb.startsWith('https://')) continue;
+        if (!matchesMedicineTitle(brandTokens, title, rawUrl, productFullName)) continue;
+        return { imageUrl: thumb, title };
+      }
+    } catch {
+      // try next query variant
+    }
+  }
+  return null;
+}
+
+app.post('/api/admin-ai/fetch-images', async (req, res) => {
+  if (!requireOwnerRole(req, res)) return;
+  try {
+    const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 15) : [];
+    const saveToSupabase = req.body?.saveToSupabase !== false;
+    if (items.length === 0) {
+      return res.status(400).json({ success: false, error: 'لا توجد أصناف لجلب صورها.' });
+    }
+    const results: Array<{
+      item_key: string;
+      name_ar: string;
+      status: 'updated' | 'not_found' | 'error';
+      image_url?: string;
+      title?: string;
+      message?: string;
+    }> = [];
+    let updatedCount = 0;
+    const CHUNK_SIZE = 5;
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const chunk = items.slice(i, i + CHUNK_SIZE);
+      const chunkResults = await Promise.all(
+        chunk.map(async (rawItem: any) => {
+          const itemKey = String(rawItem?.item_key || '').trim();
+          const nameAr = String(rawItem?.name_ar || '').trim();
+          const nameEn = rawItem?.name_en ? String(rawItem.name_en).trim() : undefined;
+          if (!itemKey || !nameAr) {
+            return { item_key: itemKey, name_ar: nameAr, status: 'error' as const, message: 'بيانات الصنف غير مكتملة' };
+          }
+          if (!isReadableMedicineName(nameAr, nameEn)) {
+            return { item_key: itemKey, name_ar: nameAr, status: 'not_found' as const, message: 'اسم غير واضح' };
+          }
+          try {
+            const found = await searchRealMedicineBoxImage(nameAr, nameEn);
+            if (!found) {
+              return { item_key: itemKey, name_ar: nameAr, status: 'not_found' as const, message: 'لم يُعثر على صورة مطابقة بثقة' };
+            }
+            if (saveToSupabase) {
+              await supabaseServerFetch(
+                `/rest/v1/pharmacy_inventory?item_key=eq.${encodeURIComponent(itemKey)}`,
+                {
+                  method: 'PATCH',
+                  headers: { Prefer: 'return=minimal' },
+                  body: JSON.stringify({ image_data_url: found.imageUrl })
+                }
+              );
+            }
+            return { item_key: itemKey, name_ar: nameAr, status: 'updated' as const, image_url: found.imageUrl, title: found.title };
+          } catch (err: any) {
+            return { item_key: itemKey, name_ar: nameAr, status: 'error' as const, message: err?.message || 'فشل الحفظ' };
+          }
+        })
+      );
+      for (const r of chunkResults) {
+        if (r.status === 'updated') updatedCount++;
+        results.push(r);
+      }
+    }
+    if (updatedCount > 0 && saveToSupabase) {
+      pushServerAiLog({
+        action: 'update_image',
+        productName: `${updatedCount} صنف`,
+        summary: `تم جلب وحفظ ${updatedCount} صورة علبة حقيقية تلقائياً في Supabase.`,
+        status: 'success',
+        commandText: 'جلب صور العلب الحقيقية تلقائياً'
+      });
+    }
+    return res.json({ success: true, results, updatedCount });
+  } catch (err: any) {
+    console.error('Error in /api/admin-ai/fetch-images:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'حدث خطأ أثناء جلب صور المنتجات.' });
   }
 });
 

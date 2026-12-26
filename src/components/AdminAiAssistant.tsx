@@ -17,9 +17,11 @@ import {
   mapRawMedicine,
   saveLocalInventory,
   forceReloadRemoteInventory,
-  batchAssignMedicineImages,
-  updateMedicineRemote
+  bulkUpsertMedicinesRemote,
+  updateMedicineRemote,
+  fetchRealMedicineImagesBatch
 } from '../services/api';
+import { getMedicineImageUrl } from '../utils/medicineImage';
 import {
   Bot,
   Send,
@@ -87,6 +89,11 @@ const STARTER_PROMPTS: Array<{ title: string; subtitle: string; text: string }> 
     title: 'أصناف بدون صورة',
     subtitle: 'اعرض المنتجات الناقصة صور',
     text: 'وريني أصناف ملهاش صور'
+  },
+  {
+    title: 'جلب صور العلب الحقيقية',
+    subtitle: 'بحث وحفظ تلقائي لكل الأصناف',
+    text: 'جلب صور العلب الحقيقية تلقائياً للأصناف اللي ملهاش صور'
   },
   {
     title: 'استعلام سريع',
@@ -168,10 +175,20 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
   const [inlineImgDrafts, setInlineImgDrafts] = useState<Record<string, string>>({});
   const [savingInlineKey, setSavingInlineKey] = useState<string | null>(null);
   const [savedInlineKeys, setSavedInlineKeys] = useState<Record<string, boolean>>({});
+  const [imgFetchProgress, setImgFetchProgress] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+    updated: number;
+    skipped: number;
+    failed: number;
+    recentThumbs: Array<{ key: string; name: string; url: string }>;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const stopImgFetchRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -187,7 +204,7 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isSending]);
+  }, [messages, isSending, imgFetchProgress?.running, imgFetchProgress?.done]);
 
   const loadLogs = async () => {
     setLoadingLogs(true);
@@ -234,54 +251,250 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
     saveLocalInventory(nextList);
   };
 
-  // Real bulk automatic image assignment using the existing smart brand/dosage-form matcher + Supabase upsert
+  // Real bulk fill of generic dosage-form images for items whose RAW Supabase image_data_url is actually empty
   const runAutoAssignImages = async () => {
     if (isAutoAssigningImages) return;
     setIsAutoAssigningImages(true);
     try {
-      const targetList = medicines.filter((m) => !m.img || !m.img.trim() || m.img.includes('1584308666744-24d5c474f2ae'));
       const sourceList = medicines.length > 0 ? medicines : await forceReloadRemoteInventory();
-      const { updatedMeds, updatedCount } = await batchAssignMedicineImages(sourceList, undefined, true);
-      onUpdateMedicines(updatedMeds);
-      saveLocalInventory(updatedMeds);
+      const modifiedMeds: Medicine[] = [];
+      const updatedList = sourceList.map((m) => {
+        const rawUrl = String(m.raw?.image_data_url || '').trim();
+        const isEmptyInDb = rawUrl.length < 8;
+        if (!isEmptyInDb) return m;
+        const assignedUrl = getMedicineImageUrl({ ...m, img: '' }, true);
+        const updatedMed: Medicine = {
+          ...m,
+          img: assignedUrl,
+          raw: m.raw ? { ...m.raw, image_data_url: assignedUrl } : { item_key: String(m.id), image_data_url: assignedUrl }
+        };
+        modifiedMeds.push(updatedMed);
+        return updatedMed;
+      });
 
-      const finalCount = updatedCount > 0 ? updatedCount : targetList.length;
-      const logEntry: AiOperationLog = {
-        id: `log_img_${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        action: 'update_image',
-        productName: `${finalCount} صنف`,
-        summary: `تم تعيين وحفظ صور صيدلانية تلقائياً لـ ${finalCount} صنف مباشرة في Supabase.`,
-        status: 'success',
-        commandText: 'تعيين صور تلقائي للأصناف الناقصة'
-      };
-      const updatedLogs = await appendAdminAiLogs([logEntry]);
-      setLogs(updatedLogs);
+      if (modifiedMeds.length > 0) {
+        const syncedCount = await bulkUpsertMedicinesRemote(modifiedMeds);
+        onUpdateMedicines(updatedList);
+        saveLocalInventory(updatedList);
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `auto_img_done_${Date.now()}`,
-          role: 'assistant',
-          text:
-            updatedCount > 0
-              ? `✅ خلّصت! تم تعيين صور صيدلانية مناسبة (حسب الاسم والمادة الفعالة والشكل الدوائي) لـ ${updatedCount} صنف وحفظها مباشرة في Supabase وتحديث المتجر فوراً.`
-              : 'كل الأصناف الحالية عندها صور مرتبطة بالفعل في المتجر! لو عاوز تحط صورة مخصصة لصنف معين، الصق الرابط جنبه واضغط حفظ.',
-          timestamp: new Date().toISOString()
-        }
-      ]);
+        const logEntry: AiOperationLog = {
+          id: `log_img_${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          action: 'update_image',
+          productName: `${syncedCount} صنف`,
+          summary: `تم حفظ صور عامة حسب الشكل الدوائي لـ ${syncedCount} صنف كان رابط صورتهم فارغاً في Supabase.`,
+          status: 'success',
+          commandText: 'تعيين صور عامة للأصناف الفارغة'
+        };
+        const updatedLogs = await appendAdminAiLogs([logEntry]);
+        setLogs(updatedLogs);
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `auto_img_done_${Date.now()}`,
+            role: 'assistant',
+            text: `✅ تم حفظ صور عامة (حسب الشكل الدوائي: أقراص/شراب/كريم...) لـ ${syncedCount} صنف كان بدون صورة في Supabase. *(ملحوظة: دي صور شكل دوائي مؤقتة — لو عاوز صورة العلبة الحقيقية لأي صنف اضغط «بحث صور» جنبه والصق الرابط واضغط حفظ.)*`,
+            timestamp: new Date().toISOString()
+          }
+        ]);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `auto_img_done_${Date.now()}`,
+            role: 'assistant',
+            text: 'كل الصفوف في قاعدة البيانات فيها رابط صورة بالفعل (بعضها صور عامة مؤقتة من Unsplash). لاستبدالها بصور العلبة الحقيقية: اضغط «بحث صور» جنب أي صنف، انسخ رابط الصورة، الصقه واضغط حفظ (أو ارفع ملف Excel بالروابط).',
+            timestamp: new Date().toISOString()
+          }
+        ]);
+      }
     } catch (err: any) {
       setMessages((prev) => [
         ...prev,
         {
           id: `auto_img_err_${Date.now()}`,
           role: 'assistant',
-          text: `حصل خطأ أثناء تعيين الصور تلقائياً: ${err?.message || 'حاول مرة أخرى.'}`,
+          text: `حصل خطأ أثناء حفظ الصور في Supabase: ${err?.message || 'حاول مرة أخرى.'}`,
           timestamp: new Date().toISOString()
         }
       ]);
     } finally {
       setIsAutoAssigningImages(false);
+    }
+  };
+
+  // Automatic real Egyptian medicine box photo fetcher (batches of 8, protects all existing custom/uploaded photos)
+  const runRealBoxImageFetcher = async () => {
+    if (imgFetchProgress?.running) return;
+    stopImgFetchRef.current = false;
+
+    const sourceList = medicines.length > 0 ? medicines : await forceReloadRemoteInventory();
+    const seenKeys = new Set<string>();
+    const targets: Array<{ item_key: string; name_ar: string; name_en?: string }> = [];
+
+    for (const m of sourceList) {
+      const itemKey = String(m.raw?.item_key || m.id || '').trim();
+      if (!itemKey || seenKeys.has(itemKey)) continue;
+      const rawUrl = String(m.raw?.image_data_url || '').trim();
+      const needsRealImg = rawUrl.length < 8 || rawUrl.includes('unsplash.com');
+      if (!needsRealImg) continue;
+      const nameAr = String(m.raw?.name_ar || m.name || '').trim();
+      const nameEn = String(m.raw?.name_en || '').trim() || undefined;
+      if (!nameAr && !nameEn) continue;
+      seenKeys.add(itemKey);
+      targets.push({ item_key: itemKey, name_ar: nameAr || nameEn || '', name_en: nameEn });
+    }
+
+    if (targets.length === 0) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `real_img_none_${Date.now()}`,
+          role: 'assistant',
+          text: 'كل الأصناف في قاعدة البيانات عندها صور مخصصة حقيقية بالفعل! لو عاوز تغير صورة أي صنف، الصق رابطه مباشرة أو ارفع ملف Excel.',
+          timestamp: new Date().toISOString()
+        }
+      ]);
+      return;
+    }
+
+    setImgFetchProgress({
+      running: true,
+      done: 0,
+      total: targets.length,
+      updated: 0,
+      skipped: 0,
+      failed: 0,
+      recentThumbs: []
+    });
+
+    const BATCH_SIZE = 8;
+    let workingList = [...sourceList];
+    let done = 0;
+    let updated = 0;
+    let skipped = 0;
+    let failed = 0;
+    let recentThumbs: Array<{ key: string; name: string; url: string }> = [];
+
+    try {
+      for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+        if (stopImgFetchRef.current) break;
+        const batch = targets.slice(i, i + BATCH_SIZE);
+
+        try {
+          const res = await fetchRealMedicineImagesBatch({
+            items: batch,
+            saveToSupabase: true,
+            adminRole
+          });
+
+          const updatesByKey = new Map<string, string>();
+          for (const r of res.results || []) {
+            done++;
+            if (r.status === 'updated' && r.image_url) {
+              updated++;
+              updatesByKey.set(r.item_key, r.image_url);
+              recentThumbs = [
+                { key: r.item_key, name: r.name_ar, url: r.image_url },
+                ...recentThumbs.filter((t) => t.key !== r.item_key)
+              ].slice(0, 16);
+            } else if (r.status === 'error') {
+              failed++;
+            } else {
+              skipped++;
+            }
+          }
+
+          if (updatesByKey.size > 0) {
+            workingList = workingList.map((m) => {
+              const key = String(m.raw?.item_key || m.id || '').trim();
+              const newUrl = updatesByKey.get(key);
+              if (!newUrl) return m;
+              return {
+                ...m,
+                img: newUrl,
+                raw: m.raw
+                  ? { ...m.raw, image_data_url: newUrl }
+                  : { item_key: key, image_data_url: newUrl }
+              };
+            });
+            onUpdateMedicines(workingList);
+            saveLocalInventory(workingList);
+
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.matchedProducts
+                  ? {
+                      ...msg,
+                      matchedProducts: msg.matchedProducts.map((p) => {
+                        const newUrl = updatesByKey.get(p.item_key);
+                        return newUrl ? { ...p, image_data_url: newUrl } : p;
+                      })
+                    }
+                  : msg
+              )
+            );
+          }
+        } catch {
+          done += batch.length;
+          failed += batch.length;
+        }
+
+        setImgFetchProgress({
+          running: !stopImgFetchRef.current && i + BATCH_SIZE < targets.length,
+          done,
+          total: targets.length,
+          updated,
+          skipped,
+          failed,
+          recentThumbs
+        });
+
+        if (!stopImgFetchRef.current && i + BATCH_SIZE < targets.length) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+      }
+    } finally {
+      const wasStopped = stopImgFetchRef.current;
+      stopImgFetchRef.current = false;
+
+      setImgFetchProgress({
+        running: false,
+        done,
+        total: targets.length,
+        updated,
+        skipped,
+        failed,
+        recentThumbs
+      });
+
+      if (updated > 0) {
+        const updatedLogs = await appendAdminAiLogs([
+          {
+            id: `log_real_img_${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            action: 'update_image',
+            productName: `${updated} صنف`,
+            summary: `تم جلب وحفظ ${updated} صورة علبة حقيقية في Supabase (تخطي غير مطابق: ${skipped}، فشل: ${failed}).`,
+            status: 'success',
+            commandText: 'جلب صور العلب الحقيقية تلقائياً'
+          }
+        ]);
+        setLogs(updatedLogs);
+      }
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `real_img_done_${Date.now()}`,
+          role: 'assistant',
+          text: wasStopped
+            ? `⏸️ تم إيقاف جلب الصور مؤقتاً. تم حفظ ${updated} صورة علبة حقيقية في Supabase حتى الآن (فُحص ${done} من ${targets.length}، تم تخطي ${skipped} غير مطابق). يمكنك الضغط على الزر مرة أخرى للاستكمال.`
+            : `✅ اكتمل جلب صور العلب الحقيقية! تم تحديث وحفظ ${updated} صورة علبة فعلية مباشرة في Supabase وظهرت في المتجر (فُحص ${done} صنف، تم تخطي ${skipped} صنف لعدم وجود تطابق دقيق للاسم، فشل: ${failed}).`,
+          timestamp: new Date().toISOString()
+        }
+      ]);
     }
   };
 
@@ -454,8 +667,10 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
 
       setMessages((prev) => [...prev, assistantMsg]);
 
-      // Execute automatic bulk image assignment immediately when requested!
-      if (res.intent === 'auto_assign_images' || res.actionHint === 'auto_assign_images') {
+      // Execute automatic real medicine box photo fetcher or generic dosage-form fill when requested
+      if (res.intent === 'fetch_real_images' || res.actionHint === 'fetch_real_images') {
+        void runRealBoxImageFetcher();
+      } else if (res.intent === 'auto_assign_images' || res.actionHint === 'auto_assign_images') {
         await runAutoAssignImages();
       }
     } catch (err: any) {
@@ -721,10 +936,39 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
 
           <button
             type="button"
+            onClick={() => {
+              if (imgFetchProgress?.running) {
+                stopImgFetchRef.current = true;
+              } else {
+                void runRealBoxImageFetcher();
+              }
+            }}
+            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-black cursor-pointer border transition-colors ${
+              imgFetchProgress?.running
+                ? 'bg-[#dc2626] border-[#f87171] text-white hover:bg-[#b91c1c]'
+                : 'bg-[#f20c69] border-[#ff5c9e] text-white hover:bg-[#d8085b]'
+            }`}
+            title="يبحث ويجلب صور علب الأدوية المصرية الحقيقية تلقائياً ويحفظها في Supabase"
+          >
+            {imgFetchProgress?.running ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>إيقاف ({imgFetchProgress.updated})</span>
+              </>
+            ) : (
+              <>
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span>جلب صور العلب تلقائياً</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowLogs(!showLogs)}
             className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold cursor-pointer border transition-colors ${
               showLogs
-                ? 'bg-[#f20c69] border-[#f20c69] text-white'
+                ? 'bg-[#0755b8] border-[#60a5fa] text-white'
                 : 'bg-[#1a3f66] border-[#3b82f6] text-white hover:bg-[#235284]'
             }`}
           >
@@ -786,10 +1030,20 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
                   <button
                     key={p.title}
                     type="button"
-                    onClick={() => sendMessage(p.text)}
-                    className="bg-white hover:bg-[#eff6ff] border border-[#dbe8f8] hover:border-[#60a5fa] rounded-2xl p-3.5 text-right transition-all cursor-pointer shadow-2xs"
+                    onClick={() => {
+                      if (p.title === 'جلب صور العلب الحقيقية') {
+                        void runRealBoxImageFetcher();
+                      } else {
+                        sendMessage(p.text);
+                      }
+                    }}
+                    className={`rounded-2xl p-3.5 text-right transition-all cursor-pointer shadow-2xs border ${
+                      p.title === 'جلب صور العلب الحقيقية'
+                        ? 'bg-[#fff0f6] hover:bg-[#ffe4ef] border-[#f9a8d4] hover:border-[#f20c69]'
+                        : 'bg-white hover:bg-[#eff6ff] border-[#dbe8f8] hover:border-[#60a5fa]'
+                    }`}
                   >
-                    <div className="text-xs font-black text-[#102a43]">{p.title}</div>
+                    <div className={`text-xs font-black ${p.title === 'جلب صور العلب الحقيقية' ? 'text-[#9d174d]' : 'text-[#102a43]'}`}>{p.title}</div>
                     <div className="text-[11px] text-[#64748b] mt-0.5">{p.subtitle}</div>
                   </button>
                 ))}
@@ -902,6 +1156,15 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
 
                                 {needsInlineImg && (
                                   <div className="flex items-center gap-1.5 pt-1 border-t border-[#f1f5f9]">
+                                    <a
+                                      href={`https://www.google.com/search?tbm=isch&q=${encodeURIComponent(`${p.name_en || p.name_ar} مصر دواء`)}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="shrink-0 px-2 py-1 rounded-lg text-[10px] font-black bg-[#f1f5f9] hover:bg-[#e2e8f0] text-[#102a43] border border-[#cbd5e1]"
+                                      title="ابحث عن صورة العلبة الحقيقية في جوجل"
+                                    >
+                                      بحث صور
+                                    </a>
                                     <input
                                       type="url"
                                       dir="ltr"
@@ -939,24 +1202,45 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
                         </div>
 
                         {msg.filterMode === 'missing_image' && (
-                          <button
-                            type="button"
-                            disabled={isAutoAssigningImages}
-                            onClick={runAutoAssignImages}
-                            className="inline-flex items-center gap-1.5 bg-[#f20c69] hover:bg-[#d8085b] text-white text-xs font-black px-3.5 py-2 rounded-xl shadow-xs cursor-pointer disabled:opacity-60"
-                          >
-                            {isAutoAssigningImages ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                <span>جاري تعيين وحفظ الصور تلقائياً...</span>
-                              </>
-                            ) : (
-                              <>
-                                <Zap className="w-3.5 h-3.5" />
-                                <span>تعيين صور تلقائي لكل الأصناف الناقصة وحفظها فوراً</span>
-                              </>
-                            )}
-                          </button>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={Boolean(imgFetchProgress?.running)}
+                              onClick={() => void runRealBoxImageFetcher()}
+                              className="inline-flex items-center gap-1.5 bg-[#f20c69] hover:bg-[#d8085b] text-white text-xs font-black px-3.5 py-2 rounded-xl shadow-xs cursor-pointer disabled:opacity-60"
+                            >
+                              {imgFetchProgress?.running ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>جاري جلب صور العلب ({imgFetchProgress.done}/{imgFetchProgress.total})</span>
+                                </>
+                              ) : (
+                                <>
+                                  <ImageIcon className="w-3.5 h-3.5" />
+                                  <span>جلب صور العلب الحقيقية تلقائياً</span>
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isAutoAssigningImages}
+                              onClick={runAutoAssignImages}
+                              className="inline-flex items-center gap-1.5 bg-white hover:bg-[#f1f5f9] text-[#334155] border border-[#cbd5e1] text-[11px] font-bold px-3 py-2 rounded-xl cursor-pointer disabled:opacity-60"
+                            >
+                              {isAutoAssigningImages ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>جاري الحفظ...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Zap className="w-3.5 h-3.5" />
+                                  <span>ملء الفارغ بصور عامة مؤقتة</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
                         )}
                       </div>
                     )}
@@ -1214,6 +1498,91 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
                 </div>
               );
             })
+          )}
+
+          {/* Live Real Medicine Box Image Fetch Progress & Thumbnail Preview */}
+          {imgFetchProgress && (
+            <div className="bg-white border-2 border-[#f20c69] rounded-2xl p-3.5 shadow-sm space-y-2.5">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  {imgFetchProgress.running ? (
+                    <Loader2 className="w-4 h-4 text-[#f20c69] animate-spin shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
+                  )}
+                  <span className="text-xs font-black text-[#102a43]">
+                    {imgFetchProgress.running
+                      ? `جاري جلب وحفظ صور العلب الحقيقية: ${imgFetchProgress.done} / ${imgFetchProgress.total}`
+                      : `انتهى الفحص: ${imgFetchProgress.done} / ${imgFetchProgress.total}`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {imgFetchProgress.running ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopImgFetchRef.current = true;
+                      }}
+                      className="text-[11px] font-black bg-[#fee2e2] hover:bg-[#fecaca] text-[#991b1b] border border-[#fca5a5] px-2.5 py-1 rounded-lg cursor-pointer"
+                    >
+                      إيقاف مؤقت
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setImgFetchProgress(null)}
+                      className="text-[11px] font-bold bg-[#f1f5f9] hover:bg-[#e2e8f0] text-[#475569] px-2 py-1 rounded-lg cursor-pointer"
+                    >
+                      إخفاء
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="w-full h-2.5 bg-[#f1f5f9] rounded-full overflow-hidden">
+                <div
+                  className="h-full transition-all duration-300"
+                  style={{
+                    width: `${Math.min(100, Math.round((imgFetchProgress.done / Math.max(1, imgFetchProgress.total)) * 100))}%`,
+                    backgroundImage: 'linear-gradient(90deg, #0755b8 0%, #f20c69 100%)'
+                  }}
+                />
+              </div>
+
+              <div className="flex items-center gap-3 text-[11px] font-bold flex-wrap">
+                <span className="text-[#047857]">✅ تم حفظ {imgFetchProgress.updated} صورة حقيقية</span>
+                <span className="text-[#92400e]">⏭️ تخطي غير مطابق: {imgFetchProgress.skipped}</span>
+                {imgFetchProgress.failed > 0 && (
+                  <span className="text-[#be123c]">⚠️ تعذر: {imgFetchProgress.failed}</span>
+                )}
+              </div>
+
+              {imgFetchProgress.recentThumbs.length > 0 && (
+                <div className="pt-1.5 border-t border-[#f1f5f9]">
+                  <div className="text-[10px] font-bold text-[#64748b] mb-1.5">
+                    أحدث صور العلب التي تم حفظها مباشرة في Supabase:
+                  </div>
+                  <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                    {imgFetchProgress.recentThumbs.map((t) => (
+                      <div
+                        key={t.key}
+                        className="w-16 shrink-0 bg-[#f8fafc] border border-[#dbe8f8] rounded-xl p-1 text-center"
+                        title={t.name}
+                      >
+                        <img
+                          src={t.url}
+                          alt={t.name}
+                          className="w-full h-12 object-contain rounded-lg bg-white"
+                        />
+                        <div className="text-[9px] font-bold text-[#102a43] truncate mt-0.5">
+                          {t.name}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           {/* Typing / Working Indicator */}
