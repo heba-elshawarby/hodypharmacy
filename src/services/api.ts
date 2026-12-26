@@ -27,7 +27,8 @@ import {
   PrescriptionExtractedMedicine,
   AiParsedOperation,
   AiExecutionResult,
-  AiOperationLog
+  AiOperationLog,
+  AiChatResponse
 } from '../types';
 import { getMedicineImageUrl, isPlaceholderOrGenericImage } from '../utils/medicineImage';
 import { smartMatchesMedicineQuery } from '../utils/medicalSearch';
@@ -1724,5 +1725,36 @@ export async function appendAdminAiLogs(newLogs: AiOperationLog[]): Promise<AiOp
 
   return combined;
 }
+
+export async function sendAdminAiChatMessage(payload: {
+  message: string;
+  history: Array<{ role: 'user' | 'assistant'; text: string }>;
+  pendingOperations?: AiParsedOperation[];
+  items?: Record<string, any>[];
+  mode: 'auto' | 'preview';
+  adminRole?: 'owner' | 'pharmacist';
+}): Promise<AiChatResponse> {
+  const res = await fetch('/api/admin-ai/chat', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Role': payload.adminRole || 'pharmacist'
+    },
+    body: JSON.stringify({
+      message: payload.message,
+      history: payload.history,
+      pendingOperations: payload.pendingOperations || [],
+      items: payload.items,
+      mode: payload.mode
+    })
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `تعذر الاتصال بالمساعد الذكي (${res.status})`);
+  }
+  return data as AiChatResponse;
+}
+
 
 

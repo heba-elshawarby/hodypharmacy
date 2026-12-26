@@ -202,3 +202,31 @@ export interface AiExecutionResult {
   existingItem?: AiProductSnapshot | null;
 }
 
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+  pendingOperations?: AiParsedOperation[];
+  executionResults?: AiExecutionResult[];
+  blockedActions?: string[];
+  matchedProducts?: AiProductSnapshot[];
+  attachmentLabel?: string;
+}
+
+export interface AiChatResponse {
+  success: boolean;
+  reply: string;
+  intent: string;
+  executed: boolean;
+  clearPending?: boolean;
+  pendingOperations?: AiParsedOperation[];
+  results?: AiExecutionResult[];
+  savedRows?: Array<{ type: 'add' | 'update'; row: any }>;
+  logs?: AiOperationLog[];
+  blockedActions?: string[];
+  matchedProducts?: AiProductSnapshot[];
+  error?: string;
+}
+
+
