@@ -1413,7 +1413,7 @@ async function parseApiJsonOrThrow(res: Response, defaultError: string): Promise
 
   if (res.status === 404 || (!isJson && res.ok)) {
     throw new Error(
-      'خادم الذكاء الاصطناعي غير متاح على هذا الرابط لأن الموقع مرفوع كواجهة ثابتة فقط (بدون خادم خلفي server.ts). استخدم رابط التطبيق الكامل أو اربط متغير VITE_API_BASE_URL بعنوان الخادم الخلفي.'
+      'خادم المساعد الذكي (Netlify Function) لم يُنشر بعد على هذا الدومين. أعد نشر الموقع على Netlify مع التأكد من وجود متغير GEMINI_API_KEY في Environment variables.'
     );
   }
 
