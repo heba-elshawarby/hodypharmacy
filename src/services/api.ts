@@ -1401,6 +1401,29 @@ export function deleteMissingMedicineRequest(id: string): MissingMedicineRequest
 // Doctor Prescription Analysis with Gemini API & Inventory Matching
 // -------------------------------------------------------------
 
+function resolveApiUrl(path: string): string {
+  const base = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  return base ? `${base}${path}` : path;
+}
+
+async function parseApiJsonOrThrow(res: Response, defaultError: string): Promise<any> {
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+  const data = isJson ? await res.json().catch(() => ({})) : {};
+
+  if (res.status === 404 || (!isJson && res.ok)) {
+    throw new Error(
+      'خادم الذكاء الاصطناعي غير متاح على هذا الرابط لأن الموقع مرفوع كواجهة ثابتة فقط (بدون خادم خلفي server.ts). استخدم رابط التطبيق الكامل أو اربط متغير VITE_API_BASE_URL بعنوان الخادم الخلفي.'
+    );
+  }
+
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `${defaultError} (${res.status})`);
+  }
+
+  return data;
+}
+
 export async function analyzePrescriptionImage(
   base64Data: string,
   mimeType: string = 'image/jpeg'
@@ -1412,7 +1435,7 @@ export async function analyzePrescriptionImage(
   error?: string;
 }> {
   try {
-    const res = await fetch('/api/analyze-prescription', {
+    const res = await fetch(resolveApiUrl('/api/analyze-prescription'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
@@ -1422,6 +1445,10 @@ export async function analyzePrescriptionImage(
         mimeType
       })
     });
+
+    if (res.status === 404) {
+      throw new Error('خادم تحليل الروشتات غير متاح على هذه الاستضافة الثابتة (404).');
+    }
 
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
@@ -1484,7 +1511,7 @@ export async function fillActiveIngredientsBatch(
   medsToProcess: Medicine[]
 ): Promise<{ id: string; active: string; form?: string; category?: string; nameEn?: string }[]> {
   try {
-    const res = await fetch('/api/fill-active-ingredients', {
+    const res = await fetch(resolveApiUrl('/api/fill-active-ingredients'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
@@ -1498,6 +1525,10 @@ export async function fillActiveIngredientsBatch(
         }))
       })
     });
+
+    if (res.status === 404) {
+      throw new Error('خادم الذكاء الاصطناعي غير متاح على هذه الاستضافة الثابتة (404).');
+    }
 
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -1585,7 +1616,7 @@ export async function parseAdminAiCommand(payload: {
   blockedActions: string[];
   catalogCount: number;
 }> {
-  const res = await fetch('/api/admin-ai/parse', {
+  const res = await fetch(resolveApiUrl('/api/admin-ai/parse'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1598,11 +1629,7 @@ export async function parseAdminAiCommand(payload: {
     })
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.success) {
-    throw new Error(data?.error || `تعذر تحليل الأمر (${res.status})`);
-  }
-  return data;
+  return parseApiJsonOrThrow(res, 'تعذر تحليل الأمر');
 }
 
 export async function executeAdminAiOperations(payload: {
@@ -1616,7 +1643,7 @@ export async function executeAdminAiOperations(payload: {
   logs: AiOperationLog[];
   usingServiceRole?: boolean;
 }> {
-  const res = await fetch('/api/admin-ai/execute', {
+  const res = await fetch(resolveApiUrl('/api/admin-ai/execute'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1628,11 +1655,7 @@ export async function executeAdminAiOperations(payload: {
     })
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.success) {
-    throw new Error(data?.error || `تعذر تنفيذ العمليات (${res.status})`);
-  }
-  return data;
+  return parseApiJsonOrThrow(res, 'تعذر تنفيذ العمليات');
 }
 
 export function getLocalAdminAiLogs(): AiOperationLog[] {
@@ -1672,7 +1695,7 @@ export async function fetchAdminAiLogs(adminRole: 'owner' | 'pharmacist' = 'owne
   // 3. Recent live server logs
   if (adminRole === 'owner') {
     try {
-      const res = await fetch('/api/admin-ai/logs', {
+      const res = await fetch(resolveApiUrl('/api/admin-ai/logs'), {
         headers: { 'X-Admin-Role': adminRole }
       });
       if (res.ok) {
@@ -1734,7 +1757,7 @@ export async function sendAdminAiChatMessage(payload: {
   mode: 'auto' | 'preview';
   adminRole?: 'owner' | 'pharmacist';
 }): Promise<AiChatResponse> {
-  const res = await fetch('/api/admin-ai/chat', {
+  const res = await fetch(resolveApiUrl('/api/admin-ai/chat'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1749,10 +1772,7 @@ export async function sendAdminAiChatMessage(payload: {
     })
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.success) {
-    throw new Error(data?.error || `تعذر الاتصال بالمساعد الذكي (${res.status})`);
-  }
+  const data = await parseApiJsonOrThrow(res, 'تعذر الاتصال بالمساعد الذكي');
   return data as AiChatResponse;
 }
 
