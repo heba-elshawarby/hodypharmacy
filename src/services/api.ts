@@ -11,7 +11,8 @@ import {
   LOCAL_MISSING_MEDS_KEY,
   SESSION_STORAGE_KEY,
   PENDING_PROFILE_KEY,
-  PHARMACY_LOGO_KEY
+  PHARMACY_LOGO_KEY,
+  LOCAL_AI_LOGS_KEY
 } from '../constants/api';
 import { INITIAL_MEDICINES, INITIAL_COSMETICS } from '../constants/sampleData';
 import {
@@ -23,7 +24,10 @@ import {
   CosmeticItem,
   RegisteredCustomer,
   MissingMedicineRequest,
-  PrescriptionExtractedMedicine
+  PrescriptionExtractedMedicine,
+  AiParsedOperation,
+  AiExecutionResult,
+  AiOperationLog
 } from '../types';
 import { getMedicineImageUrl, isPlaceholderOrGenericImage } from '../utils/medicineImage';
 import { smartMatchesMedicineQuery } from '../utils/medicalSearch';
@@ -33,6 +37,7 @@ import { detectSmartDepartmentAndCategory } from '../utils/categories';
 import {
   collection,
   doc,
+  getDoc,
   setDoc,
   getDocs,
   updateDoc,
@@ -1562,4 +1567,162 @@ export async function batchAssignMedicineImages(
 
   return { updatedMeds, updatedCount };
 }
+
+// -------------------------------------------------------------
+// Admin AI Product Management Assistant API Helpers
+// -------------------------------------------------------------
+
+export async function parseAdminAiCommand(payload: {
+  command?: string;
+  items?: Record<string, any>[];
+  source?: 'text' | 'list' | 'excel';
+  adminRole?: 'owner' | 'pharmacist';
+}): Promise<{
+  success: boolean;
+  summary: string;
+  operations: AiParsedOperation[];
+  blockedActions: string[];
+  catalogCount: number;
+}> {
+  const res = await fetch('/api/admin-ai/parse', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Role': payload.adminRole || 'pharmacist'
+    },
+    body: JSON.stringify({
+      command: payload.command || '',
+      items: payload.items,
+      source: payload.source || 'text'
+    })
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `تعذر تحليل الأمر (${res.status})`);
+  }
+  return data;
+}
+
+export async function executeAdminAiOperations(payload: {
+  operations: AiParsedOperation[];
+  commandText?: string;
+  adminRole?: 'owner' | 'pharmacist';
+}): Promise<{
+  success: boolean;
+  results: AiExecutionResult[];
+  savedRows: Array<{ type: 'add' | 'update'; row: any }>;
+  logs: AiOperationLog[];
+  usingServiceRole?: boolean;
+}> {
+  const res = await fetch('/api/admin-ai/execute', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Admin-Role': payload.adminRole || 'pharmacist'
+    },
+    body: JSON.stringify({
+      operations: payload.operations,
+      commandText: payload.commandText || ''
+    })
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `تعذر تنفيذ العمليات (${res.status})`);
+  }
+  return data;
+}
+
+export function getLocalAdminAiLogs(): AiOperationLog[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_AI_LOGS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchAdminAiLogs(adminRole: 'owner' | 'pharmacist' = 'owner'): Promise<AiOperationLog[]> {
+  const mergedMap = new Map<string, AiOperationLog>();
+
+  // 1. Local cache
+  for (const l of getLocalAdminAiLogs()) {
+    if (l?.id) mergedMap.set(l.id, l);
+  }
+
+  // 2. Cloud logs from Firestore pharmacy_settings/ai_assistant_logs
+  try {
+    const snap = await getDoc(doc(db, 'pharmacy_settings', 'ai_assistant_logs'));
+    if (snap.exists()) {
+      const data = snap.data();
+      if (Array.isArray(data?.entries)) {
+        for (const l of data.entries as AiOperationLog[]) {
+          if (l?.id) mergedMap.set(l.id, l);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load AI logs from Firestore:', err);
+  }
+
+  // 3. Recent live server logs
+  if (adminRole === 'owner') {
+    try {
+      const res = await fetch('/api/admin-ai/logs', {
+        headers: { 'X-Admin-Role': adminRole }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.logs)) {
+          for (const l of data.logs as AiOperationLog[]) {
+            if (l?.id) mergedMap.set(l.id, l);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const combined = Array.from(mergedMap.values())
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+    .slice(0, 100);
+
+  try {
+    localStorage.setItem(LOCAL_AI_LOGS_KEY, JSON.stringify(combined));
+  } catch {}
+
+  return combined;
+}
+
+export async function appendAdminAiLogs(newLogs: AiOperationLog[]): Promise<AiOperationLog[]> {
+  if (!Array.isArray(newLogs) || newLogs.length === 0) return getLocalAdminAiLogs();
+
+  const existing = getLocalAdminAiLogs();
+  const map = new Map<string, AiOperationLog>();
+  for (const l of [...newLogs, ...existing]) {
+    if (l?.id) map.set(l.id, l);
+  }
+
+  const combined = Array.from(map.values())
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+    .slice(0, 100);
+
+  try {
+    localStorage.setItem(LOCAL_AI_LOGS_KEY, JSON.stringify(combined));
+  } catch {}
+
+  try {
+    await setDoc(doc(db, 'pharmacy_settings', 'ai_assistant_logs'), {
+      updated_at: new Date().toISOString(),
+      entries: combined
+    });
+  } catch (err) {
+    console.warn('Could not persist AI logs to Firestore:', err);
+  }
+
+  return combined;
+}
+
 

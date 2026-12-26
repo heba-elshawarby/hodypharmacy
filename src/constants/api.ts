@@ -15,3 +15,5 @@ export const LOCAL_COSMETICS_KEY = 'shawarbi_local_cosmetics_v1';
 export const LOCAL_CUSTOMERS_KEY = 'shawarbi_local_customers_v1';
 export const LOCAL_MISSING_MEDS_KEY = 'shawarbi_missing_meds_requests_v1';
 export const PHARMACY_LOGO_KEY = 'shawarbi_pharmacy_logo_v1';
+export const LOCAL_AI_LOGS_KEY = 'shawarbi_ai_assistant_logs_v1';
+

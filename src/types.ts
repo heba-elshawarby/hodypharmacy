@@ -139,3 +139,66 @@ export interface MissingMedicineRequest {
   fulfilledAt?: string;
   source?: 'search' | 'prescription' | 'direct';
 }
+
+export type AiOperationAction = 'add' | 'update_price' | 'update_qty' | 'update_image' | 'update';
+
+export interface AiProductSnapshot {
+  item_key: string;
+  name_ar: string;
+  name_en?: string | null;
+  code?: string | null;
+  barcode?: string | null;
+  active?: string | null;
+  company?: string | null;
+  price: number;
+  qty1: number;
+  unit1: string;
+  qty2: number;
+  unit2: string;
+  image_data_url?: string | null;
+}
+
+export interface AiParsedOperation {
+  id: string;
+  action: AiOperationAction;
+  item_key?: string;
+  name_ar: string;
+  name_en?: string | null;
+  price: number | null;
+  qty1: number | null;
+  unit1: string;
+  qty2: number | null;
+  unit2: string;
+  image_url?: string | null;
+  active?: string | null;
+  company?: string | null;
+  barcode?: string | null;
+  code?: string | null;
+  note?: string;
+  status: 'ready' | 'duplicate' | 'not_found' | 'error';
+  warning?: string;
+  matchedProduct?: AiProductSnapshot | null;
+  suggestions?: AiProductSnapshot[];
+  selected: boolean;
+}
+
+export interface AiOperationLog {
+  id: string;
+  timestamp: string;
+  action: string;
+  productName: string;
+  itemKey?: string;
+  summary: string;
+  changes?: Record<string, { before: any; after: any }>;
+  status: 'success' | 'duplicate' | 'blocked' | 'error';
+  commandText?: string;
+}
+
+export interface AiExecutionResult {
+  id?: string;
+  status: 'success' | 'duplicate' | 'blocked' | 'error';
+  message: string;
+  savedRow?: any;
+  existingItem?: AiProductSnapshot | null;
+}
+

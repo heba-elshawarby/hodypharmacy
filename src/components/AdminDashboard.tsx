@@ -8,6 +8,7 @@ import { PharmacySettingsTab } from './PharmacySettingsTab';
 import { CustomersManager } from './CustomersManager';
 import { MissingMedicinesManager } from './MissingMedicinesManager';
 import { BulkImagesActiveEditor } from './BulkImagesActiveEditor';
+import { AdminAiAssistant } from './AdminAiAssistant';
 import { getPharmacyLogo, fetchLocalCustomers, fetchRemoteCustomers, fetchMissingMedicineRequests } from '../services/api';
 import { DEFAULT_PHARMACY_LOGO } from '../constants/logo';
 import {
@@ -32,7 +33,8 @@ import {
   Volume2,
   VolumeX,
   Truck,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Bot
 } from 'lucide-react';
 
 interface AdminDashboardProps {
@@ -64,7 +66,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onOpenDelivery,
   onLockAdmin
 }) => {
-  const [activeTab, setActiveTab] = useState<'orders' | 'customers' | 'missingMedicines' | 'inventory' | 'bulkImagesActive' | 'stats' | 'alternatives' | 'cosmetics' | 'settings'>('orders');
+  const [activeTab, setActiveTab] = useState<'orders' | 'customers' | 'missingMedicines' | 'inventory' | 'bulkImagesActive' | 'aiAssistant' | 'stats' | 'alternatives' | 'cosmetics' | 'settings'>('orders');
   const [logoUrl, setLogoUrl] = useState<string | null>(() => getPharmacyLogo());
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [customersCount, setCustomersCount] = useState<number>(() => fetchLocalCustomers(orders).length);
@@ -484,6 +486,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             type="button"
+            onClick={() => setActiveTab('aiAssistant')}
+            className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all whitespace-nowrap cursor-pointer border ${
+              activeTab === 'aiAssistant'
+                ? 'bg-[#f20c69] border-[#f20c69] text-white shadow-md'
+                : 'bg-[#4f46e5] hover:bg-[#6366f1] border-[#818cf8] text-white shadow-xs'
+            }`}
+            style={{
+              backgroundColor: activeTab === 'aiAssistant' ? '#f20c69' : '#4f46e5',
+              color: '#ffffff',
+              borderColor: activeTab === 'aiAssistant' ? '#f20c69' : '#818cf8'
+            }}
+          >
+            <Bot className="w-4 h-4" />
+            <span>المساعد الذكي لإدارة المنتجات</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab('customers')}
             className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all whitespace-nowrap cursor-pointer border ${
               activeTab === 'customers'
@@ -858,6 +878,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             isReadOnly={adminRole === 'pharmacist'}
             onBackToInventory={() => setActiveTab('inventory')}
           />
+        )}
+
+        {/* AI Product Management Assistant Tab (Admin Owner Only) */}
+        {activeTab === 'aiAssistant' && (
+          adminRole === 'owner' ? (
+            <AdminAiAssistant
+              medicines={medicines}
+              onUpdateMedicines={onUpdateMedicines}
+              adminRole={adminRole}
+              onPreviewCustomerStore={onExitAdmin}
+            />
+          ) : (
+            <div className="bg-white border border-[#e0ebf8] rounded-3xl p-8 sm:p-12 text-center max-w-xl mx-auto shadow-sm">
+              <div className="w-16 h-16 rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 mx-auto flex items-center justify-center mb-4">
+                <Lock className="w-8 h-8" />
+              </div>
+              <h3 className="text-xl font-black text-gray-800 mb-2">
+                قسم محمي: مخصص لصاحب الصيدلية فقط 👑
+              </h3>
+              <p className="text-sm text-gray-500 leading-relaxed mb-6">
+                المساعد الذكي لإدارة المنتجات متاح فقط بحساب صاحب الصيدلية لمنع أي تعديلات غير مصرح بها على المخزون والأسعار.
+              </p>
+              {onSwitchToOwner && (
+                <button
+                  type="button"
+                  onClick={onSwitchToOwner}
+                  className="bg-amber-400 hover:bg-amber-300 text-gray-950 font-black px-6 py-3 rounded-2xl transition-all shadow-md cursor-pointer flex items-center gap-2 mx-auto active:scale-95"
+                >
+                  <Crown className="w-5 h-5 text-amber-900" />
+                  <span>دخول بكلمة مرور صاحب الصيدلية</span>
+                </button>
+              )}
+            </div>
+          )
         )}
 
         {/* Alternatives Tab */}

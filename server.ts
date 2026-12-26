@@ -3,6 +3,8 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import crypto from 'crypto';
+import { OLD_SUPABASE_URL, OLD_SUPABASE_KEY } from './src/constants/api.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,7 +20,7 @@ app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, X-Admin-Role');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
   }
@@ -311,6 +313,939 @@ app.post('/api/analyze-prescription', async (req, res) => {
       error: error.message || 'حدث خطأ أثناء فحص صورة الروشتة. يرجى التأكد من وضوح الصورة والمحاولة مرة أخرى.'
     });
   }
+});
+
+// -------------------------------------------------------------
+// Admin AI Product Management Assistant (Gemini + Supabase)
+// -------------------------------------------------------------
+
+const ALLOWED_AI_ACTIONS = new Set([
+  'add',
+  'update_price',
+  'update_qty',
+  'update_image',
+  'update'
+]);
+
+const FORBIDDEN_KEYWORD_RE = /(?:حذف|احذف|امسح|مسح|ازالة|ازل|إزالة|إزل|تصفير المخزون|delete\s|remove\s|drop\s|truncate\s|اعدادات|إعدادات|كلمة\s*المرور|باسورد|شعار\s*الموقع|تغيير\s*الشعار|settings|password)/i;
+
+interface ServerAiLog {
+  id: string;
+  timestamp: string;
+  action: string;
+  productName: string;
+  itemKey?: string;
+  summary: string;
+  changes?: Record<string, { before: any; after: any }>;
+  status: 'success' | 'duplicate' | 'blocked' | 'error';
+  commandText?: string;
+}
+
+const serverAiLogs: ServerAiLog[] = [];
+
+function pushServerAiLog(entry: Omit<ServerAiLog, 'id' | 'timestamp'>): ServerAiLog {
+  const log: ServerAiLog = {
+    id: `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    ...entry
+  };
+  serverAiLogs.unshift(log);
+  if (serverAiLogs.length > 200) {
+    serverAiLogs.length = 200;
+  }
+  return log;
+}
+
+function getSupabaseServerConfig() {
+  const url = (process.env.SUPABASE_URL || OLD_SUPABASE_URL).replace(/\/$/, '');
+  // Use Service Role Key exclusively on the server if configured; otherwise fall back to existing publishable key
+  const key =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    OLD_SUPABASE_KEY;
+  return { url, key, usingServiceRole: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY) };
+}
+
+async function supabaseServerFetch(pathAndQuery: string, options: RequestInit = {}) {
+  const { url, key } = getSupabaseServerConfig();
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(`${url}${pathAndQuery}`, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        'Content-Type': 'application/json',
+        ...(options.headers || {})
+      }
+    });
+    clearTimeout(timeoutId);
+    const text = await res.text().catch(() => '');
+    if (!res.ok) {
+      throw new Error(text || `Supabase HTTP ${res.status}`);
+    }
+    return text ? JSON.parse(text) : null;
+  } catch (err) {
+    clearTimeout(timeoutId);
+    throw err;
+  }
+}
+
+async function fetchLiveSupabaseInventory(): Promise<any[]> {
+  const rows: any[] = [];
+  const PAGE_SIZE = 1000;
+  for (let offset = 0; offset < 10000; offset += PAGE_SIZE) {
+    const page = await supabaseServerFetch(
+      `/rest/v1/pharmacy_inventory?select=item_key,code,barcode,name_ar,name_en,active,company,price,qty1,unit1,qty2,unit2,image_data_url,updated_at&order=name_ar.asc&limit=${PAGE_SIZE}&offset=${offset}`,
+      { headers: { 'Cache-Control': 'no-cache' } }
+    );
+    if (!Array.isArray(page) || page.length === 0) break;
+    rows.push(...page);
+    if (page.length < PAGE_SIZE) break;
+  }
+  return rows;
+}
+
+function normAr(x: any): string {
+  return String(x ?? '')
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u06D6-\u06ED]/g, '')
+    .replace(/ـ/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/[٠-٩]/g, (ch) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(ch)))
+    .replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, ' ')
+    .replace(/([0-9]+)\s*(جم|جرام|ملجم|مجم|مل|سم|mg|g|ml)/gi, '$1 $2')
+    .replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function compactAr(x: any): string {
+  return normAr(x).replace(/\s+/g, '');
+}
+
+function isValidHttpUrl(value: any): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function parseSafeNumber(val: any): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const cleaned = String(val)
+    .replace(/[٠-٩]/g, (ch) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(ch)))
+    .replace(/,/g, '.')
+    .replace(/[^0-9.-]/g, '');
+  if (!cleaned) return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function makeItemKey(name: string): string {
+  const ascii = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24);
+  const rand = crypto.randomBytes(3).toString('hex');
+  return `ai_${ascii || 'item'}_${Date.now().toString(36)}_${rand}`;
+}
+
+function findMatchingInventoryRow(
+  rows: any[],
+  query: { itemKey?: string; name?: string; nameEn?: string; barcode?: string; code?: string }
+): { exact: any | null; reason: string; suggestions: any[] } {
+  const targetKey = String(query.itemKey || '').trim();
+  if (targetKey) {
+    const byKey = rows.find((r) => String(r.item_key) === targetKey);
+    if (byKey) return { exact: byKey, reason: 'item_key', suggestions: [] };
+  }
+
+  const targetBarcode = String(query.barcode || '').trim();
+  if (targetBarcode.length >= 5 && !/^0+$/.test(targetBarcode)) {
+    const byBarcode = rows.find((r) => String(r.barcode || '').trim() === targetBarcode);
+    if (byBarcode) return { exact: byBarcode, reason: 'تطابق الباركود', suggestions: [] };
+  }
+
+  const targetCode = String(query.code || '').trim();
+  if (targetCode.length >= 2 && targetCode !== '0' && targetCode !== '-') {
+    const byCode = rows.find((r) => String(r.code || '').trim() === targetCode);
+    if (byCode) return { exact: byCode, reason: 'تطابق كود الصنف', suggestions: [] };
+  }
+
+  const qNorms = [normAr(query.name), normAr(query.nameEn)].filter((s) => s.length >= 2);
+  const qCompacts = qNorms.map((s) => s.replace(/\s+/g, ''));
+
+  if (qNorms.length === 0) {
+    return { exact: null, reason: '', suggestions: [] };
+  }
+
+  for (const r of rows) {
+    const rNorms = [normAr(r.name_ar), normAr(r.name_en)].filter(Boolean);
+    const rCompacts = rNorms.map((s) => s.replace(/\s+/g, ''));
+    if (qNorms.some((qn) => rNorms.includes(qn)) || qCompacts.some((qc) => qc.length >= 3 && rCompacts.includes(qc))) {
+      return { exact: r, reason: 'تطابق الاسم', suggestions: [] };
+    }
+  }
+
+  // Fuzzy token scoring for suggestions (and single strong match on update)
+  const qTokens = qNorms.join(' ').split(' ').filter((t) => t.length >= 2);
+  const scored: Array<{ row: any; score: number }> = [];
+  for (const r of rows) {
+    const hayNorm = `${normAr(r.name_ar)} ${normAr(r.name_en)}`.trim();
+    const hayCompact = hayNorm.replace(/\s+/g, '');
+    if (!hayNorm) continue;
+    let score = 0;
+    for (const qc of qCompacts) {
+      if (qc.length >= 4 && hayCompact.includes(qc)) score += 60;
+      else if (hayCompact.length >= 4 && qc.includes(hayCompact)) score += 40;
+    }
+    if (qTokens.length > 0) {
+      let matchedTokens = 0;
+      for (const t of qTokens) {
+        if (hayNorm.includes(t)) matchedTokens++;
+      }
+      score += Math.round((matchedTokens / qTokens.length) * 50);
+    }
+    if (score >= 35) {
+      scored.push({ row: r, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return {
+    exact: null,
+    reason: '',
+    suggestions: scored.slice(0, 4).map((s) => s.row)
+  };
+}
+
+function summarizeRowForClient(row: any) {
+  if (!row) return null;
+  return {
+    item_key: String(row.item_key),
+    name_ar: String(row.name_ar || row.name_en || ''),
+    name_en: row.name_en || null,
+    code: row.code || null,
+    barcode: row.barcode || null,
+    active: row.active || null,
+    company: row.company || null,
+    price: Number(row.price) || 0,
+    qty1: Number(row.qty1) || 0,
+    unit1: String(row.unit1 || 'علبة'),
+    qty2: Number(row.qty2) || 0,
+    unit2: String(row.unit2 || 'شريط'),
+    image_data_url: row.image_data_url || null
+  };
+}
+
+function requireOwnerRole(req: express.Request, res: express.Response): boolean {
+  const role = String(req.header('x-admin-role') || '').trim().toLowerCase();
+  if (role !== 'owner') {
+    res.status(403).json({
+      success: false,
+      error: 'هذا القسم مخصص لصاحب الصيدلية (المدير) فقط.'
+    });
+    return false;
+  }
+  return true;
+}
+
+// Parse natural Arabic command / list / Excel rows using Gemini API into preview operations
+app.post('/api/admin-ai/parse', async (req, res) => {
+  if (!requireOwnerRole(req, res)) return;
+
+  try {
+    const commandRaw = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
+    const excelRows = Array.isArray(req.body?.items) ? req.body.items.slice(0, 100) : null;
+    const source = req.body?.source === 'excel' ? 'excel' : req.body?.source === 'list' ? 'list' : 'text';
+
+    if (!commandRaw && (!excelRows || excelRows.length === 0)) {
+      return res.status(400).json({
+        success: false,
+        error: 'يرجى كتابة أمر أو قائمة منتجات أو رفع ملف Excel.'
+      });
+    }
+
+    const ai = getAIClient();
+    if (!ai) {
+      return res.status(503).json({
+        success: false,
+        error: 'خدمة Gemini غير مهيأة حالياً (مفتاح GEMINI_API_KEY غير متوفر على السيرفر).'
+      });
+    }
+
+    // Load live inventory snapshot from Supabase for accurate matching and duplicate detection
+    let liveRows: any[] = [];
+    try {
+      liveRows = await fetchLiveSupabaseInventory();
+    } catch (err: any) {
+      console.warn('Could not load live Supabase inventory during AI parse:', err?.message || err);
+    }
+
+    // Build compact candidate hints for Gemini to improve Arabic name matching without huge token load
+    const sampleHints: string[] = [];
+    if (commandRaw && liveRows.length > 0) {
+      const tokens = normAr(commandRaw)
+        .split(' ')
+        .filter((t) => t.length >= 3 && !/^\d+$/.test(t));
+      const matched = new Set<string>();
+      for (const r of liveRows) {
+        if (matched.size >= 40) break;
+        const rn = `${normAr(r.name_ar)} ${normAr(r.name_en)}`;
+        if (tokens.some((t) => rn.includes(t))) {
+          matched.add(`${r.name_ar}${r.name_en ? ` (${r.name_en})` : ''} — سعر: ${r.price} — كمية: ${r.qty1}`);
+        }
+      }
+      sampleHints.push(...Array.from(matched));
+    }
+
+    const systemInstruction = `أنت مساعد ذكي متخصص لإدارة مخزون منتجات «صيدلية د. هبه الشواربي» باللغة العربية.
+مهمتك تحويل أوامر المدير أو قوائم المنتجات أو صفوف ملفات Excel إلى عمليات JSON منظمة للمراجعة قبل الحفظ.
+
+القواعد الصارمة:
+1. الأنواع المسموح بها فقط في الحقل action:
+   - "add": لإضافة صنف جديد.
+   - "update_price": لتغيير سعر منتج موجود.
+   - "update_qty": لتعديل كمية منتج موجود.
+   - "update_image": لإضافة أو تغيير رابط صورة منتج موجود.
+   - "update": لتعديل أكثر من حقل معاً (مثل السعر والكمية أو الصورة) لمنتج موجود.
+2. يُمنع منعاً باتاً إرجاع أي عملية حذف (delete/remove) أو تعديل إعدادات الموقع أو كلمات المرور أو الشعار أو الطلبات أو العملاء. إذا طلب المستخدم شيئاً من ذلك، ضعه في blockedActions مع سبب الرفض بالعربية ولا تضعه في operations.
+3. بالنسبة للروابط (image_url): انسخ الرابط كما هو بدقة تامة إن وُجد (http/https فقط)، وإلا اتركه فارغاً أو null.
+4. للأرقام: حوّل الأرقام العربية (٠١٢٣٤٥٦٧٨٩) إلى أرقام قياسية. إذا ذُكرت الكمية بدون وحدة استخدم unit1 = "علبة".
+5. لا تخترع سعراً أو كمية غير مذكورة عند التعديل (اترك الحقل غير المطلوب تعديله null).
+6. إذا كان المصدر ملف Excel أو قائمة، استخرج كل صف كعملية add (أو update إن كان هناك طلب تعديل صريح).
+7. اكتب summary باللغة العربية الواضحة والمختصرة تشرح ما فهمته من الأمر.`;
+
+    const userInputPayload = excelRows && excelRows.length > 0
+      ? `المصدر: ملف Excel (${excelRows.length} صف)\nملاحظة إضافية من المدير: ${commandRaw || 'لا توجد'}\nالبيانات:\n${JSON.stringify(excelRows, null, 2)}`
+      : `المصدر: ${source === 'list' ? 'قائمة منتجات مكتوبة' : 'أمر نصي'}\nأمر المدير:\n${commandRaw}\n${
+          sampleHints.length > 0
+            ? `\nأمثلة لأصناف قريبة موجودة حالياً في قاعدة البيانات للمساعدة في مطابقة الأسماء:\n- ${sampleHints.join('\n- ')}`
+            : ''
+        }`;
+
+    const allModels = ['gemini-helium', 'gemini-3.5-flash-lite'];
+    const availableModels = allModels.filter((m) => !isModelRateLimited(m));
+    const modelsToTry = availableModels.length > 0 ? availableModels : allModels;
+
+    let parsedAi: any = null;
+    let lastErr = '';
+    let hitRateLimit = false;
+
+    for (const model of modelsToTry) {
+      try {
+        const interaction = await ai.interactions.create({
+          model,
+          system_instruction: systemInstruction,
+          input: userInputPayload,
+          store: false,
+          generation_config: {
+            thinking_level: model === 'gemini-helium' ? 'low' : 'minimal'
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                summary: { type: 'string', description: 'Short Arabic summary of understood operations' },
+                blockedActions: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Arabic explanations of any forbidden requests (delete, settings, passwords) that were refused'
+                },
+                operations: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      action: {
+                        type: 'string',
+                        description: 'Must be one of: add, update_price, update_qty, update_image, update'
+                      },
+                      name_ar: { type: 'string', description: 'Product name in Arabic or as written' },
+                      name_en: { type: 'string', description: 'English name if mentioned' },
+                      price: { type: 'number', description: 'Sale price in EGP if specified' },
+                      qty1: { type: 'integer', description: 'Main quantity (boxes/units) if specified' },
+                      unit1: { type: 'string', description: 'Main unit label, default علبة' },
+                      qty2: { type: 'integer', description: 'Secondary quantity (strips) if specified' },
+                      unit2: { type: 'string', description: 'Secondary unit label, default شريط' },
+                      image_url: { type: 'string', description: 'Direct http/https image URL if specified' },
+                      active: { type: 'string', description: 'Active ingredient if specified' },
+                      company: { type: 'string', description: 'Manufacturer/company if specified' },
+                      barcode: { type: 'string', description: 'Barcode if specified' },
+                      code: { type: 'string', description: 'Item code if specified' },
+                      note: { type: 'string', description: 'Brief Arabic note about this operation' }
+                    },
+                    required: ['action', 'name_ar']
+                  }
+                }
+              },
+              required: ['summary', 'operations', 'blockedActions']
+            }
+          }
+        });
+
+        const rawText = interaction.output_text?.trim() || '{}';
+        const candidate = JSON.parse(rawText);
+        if (candidate && Array.isArray(candidate.operations)) {
+          parsedAi = candidate;
+          break;
+        }
+      } catch (err: any) {
+        lastErr = err?.message || String(err);
+        if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(lastErr)) {
+          hitRateLimit = true;
+          markModelRateLimited(model, lastErr);
+        }
+      }
+    }
+
+    if (!parsedAi) {
+      const status = hitRateLimit ? 429 : 502;
+      return res.status(status).json({
+        success: false,
+        error: hitRateLimit
+          ? 'تم استهلاك الحد المسموح لطلبات Gemini حالياً. يرجى المحاولة بعد قليل.'
+          : lastErr || 'تعذر تحليل الأمر باستخدام Gemini API.'
+      });
+    }
+
+    const blockedActions: string[] = Array.isArray(parsedAi.blockedActions)
+      ? parsedAi.blockedActions.map((b: any) => String(b).trim()).filter(Boolean)
+      : [];
+
+    // Extra server-side guard if command explicitly requests forbidden operations
+    if (commandRaw && FORBIDDEN_KEYWORD_RE.test(commandRaw) && blockedActions.length === 0 && parsedAi.operations.length === 0) {
+      blockedActions.push('غير مسموح للمساعد الذكي بحذف المنتجات أو تعديل إعدادات الموقع أو كلمات المرور.');
+    }
+
+    if (blockedActions.length > 0) {
+      for (const reason of blockedActions) {
+        pushServerAiLog({
+          action: 'blocked',
+          productName: '—',
+          summary: reason,
+          status: 'blocked',
+          commandText: commandRaw.slice(0, 200)
+        });
+      }
+    }
+
+    const enrichedOperations: any[] = [];
+    const seenAddNames = new Set<string>();
+
+    for (let idx = 0; idx < parsedAi.operations.length; idx++) {
+      const op = parsedAi.operations[idx];
+      const actionRaw = String(op?.action || '').trim().toLowerCase();
+
+      if (!ALLOWED_AI_ACTIONS.has(actionRaw)) {
+        const msg = `تم رفض عملية غير مسموحة (${actionRaw || 'unknown'}) للصنف "${op?.name_ar || '—'}".`;
+        blockedActions.push(msg);
+        pushServerAiLog({
+          action: actionRaw || 'forbidden',
+          productName: String(op?.name_ar || '—'),
+          summary: msg,
+          status: 'blocked',
+          commandText: commandRaw.slice(0, 200)
+        });
+        continue;
+      }
+
+      const nameAr = String(op.name_ar || op.name_en || '').trim();
+      if (!nameAr) continue;
+
+      const nameEn = op.name_en ? String(op.name_en).trim() : null;
+      const price = parseSafeNumber(op.price);
+      const qty1Num = parseSafeNumber(op.qty1);
+      const qty1 = qty1Num !== null ? Math.round(qty1Num) : null;
+      const qty2Num = parseSafeNumber(op.qty2);
+      const qty2 = qty2Num !== null ? Math.round(qty2Num) : null;
+      const unit1 = String(op.unit1 || 'علبة').trim() || 'علبة';
+      const unit2 = op.unit2 ? String(op.unit2).trim() : 'شريط';
+      const rawImg = typeof op.image_url === 'string' ? op.image_url.trim() : '';
+      const validImg = rawImg ? (isValidHttpUrl(rawImg) ? rawImg : null) : null;
+      const invalidImgWarning = rawImg && !validImg ? 'رابط الصورة غير صالح (يجب أن يبدأ بـ http:// أو https://).' : '';
+
+      const match = findMatchingInventoryRow(liveRows, {
+        name: nameAr,
+        nameEn: nameEn || undefined,
+        barcode: op.barcode,
+        code: op.code
+      });
+
+      const opId = `op_${Date.now()}_${idx}`;
+
+      if (actionRaw === 'add') {
+        const dedupKey = normAr(nameAr) || compactAr(nameAr);
+        const dupInBatch = Boolean(dedupKey && seenAddNames.has(dedupKey));
+        if (dedupKey) seenAddNames.add(dedupKey);
+
+        if (match.exact) {
+          enrichedOperations.push({
+            id: opId,
+            action: 'add',
+            name_ar: nameAr,
+            name_en: nameEn,
+            price: price,
+            qty1: qty1,
+            unit1,
+            qty2,
+            unit2,
+            image_url: validImg,
+            active: op.active ? String(op.active).trim() : null,
+            company: op.company ? String(op.company).trim() : null,
+            barcode: op.barcode ? String(op.barcode).trim() : null,
+            code: op.code ? String(op.code).trim() : null,
+            note: op.note ? String(op.note).trim() : '',
+            status: 'duplicate',
+            warning: `هذا المنتج موجود بالفعل في قاعدة البيانات (${match.reason}: "${match.exact.name_ar}"). لن يتم تكرار إضافته — يمكنك تخطيه أو تحويله إلى تعديل.`,
+            matchedProduct: summarizeRowForClient(match.exact),
+            suggestions: [],
+            selected: false
+          });
+        } else if (dupInBatch) {
+          enrichedOperations.push({
+            id: opId,
+            action: 'add',
+            name_ar: nameAr,
+            name_en: nameEn,
+            price,
+            qty1,
+            unit1,
+            qty2,
+            unit2,
+            image_url: validImg,
+            active: op.active ? String(op.active).trim() : null,
+            company: op.company ? String(op.company).trim() : null,
+            barcode: op.barcode ? String(op.barcode).trim() : null,
+            code: op.code ? String(op.code).trim() : null,
+            note: op.note ? String(op.note).trim() : '',
+            status: 'duplicate',
+            warning: 'هذا المنتج مكرر داخل نفس القائمة المرسلة — سيتم تخطي التكرار.',
+            matchedProduct: null,
+            suggestions: [],
+            selected: false
+          });
+        } else {
+          enrichedOperations.push({
+            id: opId,
+            action: 'add',
+            name_ar: nameAr,
+            name_en: nameEn,
+            price: price ?? 0,
+            qty1: qty1 ?? 0,
+            unit1,
+            qty2: qty2 ?? 0,
+            unit2,
+            image_url: validImg,
+            active: op.active ? String(op.active).trim() : null,
+            company: op.company ? String(op.company).trim() : null,
+            barcode: op.barcode ? String(op.barcode).trim() : null,
+            code: op.code ? String(op.code).trim() : null,
+            note: op.note ? String(op.note).trim() : '',
+            status: 'ready',
+            warning: invalidImgWarning || undefined,
+            matchedProduct: null,
+            suggestions: match.suggestions.map(summarizeRowForClient),
+            selected: true
+          });
+        }
+      } else {
+        // Update operation: match existing product
+        const chosenRow = match.exact || (match.suggestions.length === 1 ? match.suggestions[0] : null);
+        if (chosenRow) {
+          enrichedOperations.push({
+            id: opId,
+            action: actionRaw,
+            item_key: String(chosenRow.item_key),
+            name_ar: String(chosenRow.name_ar || nameAr),
+            name_en: nameEn || chosenRow.name_en || null,
+            price,
+            qty1,
+            unit1: op.unit1 ? String(op.unit1).trim() : String(chosenRow.unit1 || 'علبة'),
+            qty2,
+            unit2: op.unit2 ? String(op.unit2).trim() : String(chosenRow.unit2 || 'شريط'),
+            image_url: validImg,
+            active: op.active ? String(op.active).trim() : null,
+            company: op.company ? String(op.company).trim() : null,
+            barcode: op.barcode ? String(op.barcode).trim() : null,
+            code: op.code ? String(op.code).trim() : null,
+            note: op.note ? String(op.note).trim() : '',
+            status: invalidImgWarning && actionRaw === 'update_image' ? 'error' : 'ready',
+            warning: invalidImgWarning || undefined,
+            matchedProduct: summarizeRowForClient(chosenRow),
+            suggestions: [],
+            selected: !(invalidImgWarning && actionRaw === 'update_image')
+          });
+        } else {
+          enrichedOperations.push({
+            id: opId,
+            action: actionRaw,
+            name_ar: nameAr,
+            name_en: nameEn,
+            price,
+            qty1,
+            unit1,
+            qty2,
+            unit2,
+            image_url: validImg,
+            active: op.active ? String(op.active).trim() : null,
+            company: op.company ? String(op.company).trim() : null,
+            barcode: op.barcode ? String(op.barcode).trim() : null,
+            code: op.code ? String(op.code).trim() : null,
+            note: op.note ? String(op.note).trim() : '',
+            status: 'not_found',
+            warning:
+              match.suggestions.length > 0
+                ? 'تم العثور على أكثر من صنف مشابه — اختر الصنف المقصود من القائمة قبل الحفظ.'
+                : `لم يُعثر على منتج مطابق لـ "${nameAr}" في قاعدة البيانات.`,
+            matchedProduct: null,
+            suggestions: match.suggestions.map(summarizeRowForClient),
+            selected: false
+          });
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      summary: String(parsedAi.summary || '').trim(),
+      operations: enrichedOperations,
+      blockedActions,
+      catalogCount: liveRows.length
+    });
+  } catch (error: any) {
+    console.error('Error in /api/admin-ai/parse:', error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || 'حدث خطأ أثناء تحليل الأمر الذكي.'
+    });
+  }
+});
+
+// Execute approved AI operations directly against Supabase pharmacy_inventory
+app.post('/api/admin-ai/execute', async (req, res) => {
+  if (!requireOwnerRole(req, res)) return;
+
+  try {
+    const ops = Array.isArray(req.body?.operations) ? req.body.operations.slice(0, 100) : [];
+    const commandText = typeof req.body?.commandText === 'string' ? req.body.commandText.slice(0, 300) : '';
+
+    if (ops.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'لا توجد عمليات معتمدة للتنفيذ.'
+      });
+    }
+
+    // Fetch fresh live rows for authoritative duplicate detection & lookups
+    const liveRows = await fetchLiveSupabaseInventory();
+    const results: any[] = [];
+    const savedRows: any[] = [];
+    const createdLogs: ServerAiLog[] = [];
+
+    for (const op of ops) {
+      const action = String(op?.action || '').trim().toLowerCase();
+      const productName = String(op?.name_ar || op?.name_en || '').trim();
+
+      if (!ALLOWED_AI_ACTIONS.has(action)) {
+        const msg = `تم حظر عملية غير مسموحة (${action || 'غير محددة'}).`;
+        const log = pushServerAiLog({
+          action: action || 'forbidden',
+          productName: productName || '—',
+          summary: msg,
+          status: 'blocked',
+          commandText
+        });
+        createdLogs.push(log);
+        results.push({ id: op?.id, status: 'blocked', message: msg });
+        continue;
+      }
+
+      if (!productName) {
+        results.push({ id: op?.id, status: 'error', message: 'اسم المنتج مطلوب.' });
+        continue;
+      }
+
+      const rawImg = typeof op?.image_url === 'string' ? op.image_url.trim() : '';
+      if (rawImg && !isValidHttpUrl(rawImg)) {
+        const msg = `رابط الصورة غير صالح للصنف "${productName}" (يجب أن يبدأ بـ http:// أو https://).`;
+        const log = pushServerAiLog({
+          action,
+          productName,
+          summary: msg,
+          status: 'error',
+          commandText
+        });
+        createdLogs.push(log);
+        results.push({ id: op?.id, status: 'error', message: msg });
+        continue;
+      }
+
+      if (action === 'add') {
+        // Authoritative duplicate check right before insert
+        const dup = findMatchingInventoryRow(liveRows, {
+          name: productName,
+          nameEn: op?.name_en,
+          barcode: op?.barcode,
+          code: op?.code
+        });
+
+        if (dup.exact) {
+          const msg = `تم منع التكرار: "${productName}" موجود بالفعل (${dup.reason}: "${dup.exact.name_ar}").`;
+          const log = pushServerAiLog({
+            action: 'add',
+            productName,
+            itemKey: String(dup.exact.item_key),
+            summary: msg,
+            status: 'duplicate',
+            commandText
+          });
+          createdLogs.push(log);
+          results.push({
+            id: op?.id,
+            status: 'duplicate',
+            message: msg,
+            existingItem: summarizeRowForClient(dup.exact)
+          });
+          continue;
+        }
+
+        const price = parseSafeNumber(op?.price) ?? 0;
+        const qty1 = Math.round(parseSafeNumber(op?.qty1) ?? 0);
+        const qty2 = Math.round(parseSafeNumber(op?.qty2) ?? 0);
+        const itemKey = makeItemKey(op?.name_en || productName);
+
+        const insertPayload = {
+          item_key: itemKey,
+          code: op?.code ? String(op.code).trim() : null,
+          barcode: op?.barcode ? String(op.barcode).trim() : null,
+          name_ar: productName,
+          name_en: op?.name_en ? String(op.name_en).trim() : null,
+          active: op?.active ? String(op.active).trim() : null,
+          company: op?.company ? String(op.company).trim() : null,
+          price,
+          qty1,
+          unit1: String(op?.unit1 || 'علبة').trim() || 'علبة',
+          qty2,
+          unit2: op?.unit2 ? String(op.unit2).trim() : 'شريط',
+          image_data_url: rawImg || null
+        };
+
+        try {
+          const inserted = await supabaseServerFetch('/rest/v1/pharmacy_inventory', {
+            method: 'POST',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify(insertPayload)
+          });
+          const savedRow = Array.isArray(inserted) && inserted[0] ? inserted[0] : insertPayload;
+          liveRows.push(savedRow);
+          savedRows.push({ type: 'add', row: savedRow });
+
+          const msg = `تمت إضافة الصنف "${productName}" بنجاح (السعر: ${price} ج.م، الكمية: ${qty1} ${insertPayload.unit1}).`;
+          const log = pushServerAiLog({
+            action: 'add',
+            productName,
+            itemKey: String(savedRow.item_key),
+            summary: msg,
+            changes: {
+              price: { before: null, after: price },
+              qty1: { before: null, after: qty1 },
+              ...(rawImg ? { image_data_url: { before: null, after: rawImg } } : {})
+            },
+            status: 'success',
+            commandText
+          });
+          createdLogs.push(log);
+          results.push({ id: op?.id, status: 'success', message: msg, savedRow });
+        } catch (err: any) {
+          const msg = `فشل حفظ "${productName}" في Supabase: ${err?.message || err}`;
+          const log = pushServerAiLog({
+            action: 'add',
+            productName,
+            summary: msg,
+            status: 'error',
+            commandText
+          });
+          createdLogs.push(log);
+          results.push({ id: op?.id, status: 'error', message: msg });
+        }
+      } else {
+        // Update existing product (never deletes!)
+        const match = findMatchingInventoryRow(liveRows, {
+          itemKey: op?.item_key,
+          name: productName,
+          nameEn: op?.name_en,
+          barcode: op?.barcode,
+          code: op?.code
+        });
+
+        if (!match.exact) {
+          const msg = `تعذر العثور على المنتج "${productName}" لتحديثه في قاعدة البيانات.`;
+          const log = pushServerAiLog({
+            action,
+            productName,
+            summary: msg,
+            status: 'error',
+            commandText
+          });
+          createdLogs.push(log);
+          results.push({ id: op?.id, status: 'error', message: msg });
+          continue;
+        }
+
+        const existing = match.exact;
+        const patch: Record<string, any> = {};
+        const changes: Record<string, { before: any; after: any }> = {};
+
+        const wantPrice = action === 'update_price' || action === 'update';
+        const wantQty = action === 'update_qty' || action === 'update';
+        const wantImg = action === 'update_image' || action === 'update';
+
+        if (wantPrice && op?.price !== null && op?.price !== undefined && op?.price !== '') {
+          const newPrice = parseSafeNumber(op.price);
+          if (newPrice !== null) {
+            patch.price = newPrice;
+            changes.price = { before: Number(existing.price) || 0, after: newPrice };
+          }
+        }
+        if (wantQty) {
+          if (op?.qty1 !== null && op?.qty1 !== undefined && op?.qty1 !== '') {
+            const newQty1 = parseSafeNumber(op.qty1);
+            if (newQty1 !== null) {
+              const rounded = Math.round(newQty1);
+              patch.qty1 = rounded;
+              changes.qty1 = { before: Number(existing.qty1) || 0, after: rounded };
+            }
+          }
+          if (op?.unit1 && String(op.unit1).trim()) {
+            patch.unit1 = String(op.unit1).trim();
+          }
+          if (op?.qty2 !== null && op?.qty2 !== undefined && op?.qty2 !== '') {
+            const newQty2 = parseSafeNumber(op.qty2);
+            if (newQty2 !== null) {
+              const rounded2 = Math.round(newQty2);
+              patch.qty2 = rounded2;
+              changes.qty2 = { before: Number(existing.qty2) || 0, after: rounded2 };
+            }
+          }
+          if (op?.unit2 && String(op.unit2).trim()) {
+            patch.unit2 = String(op.unit2).trim();
+          }
+        }
+        if (wantImg && rawImg) {
+          patch.image_data_url = rawImg;
+          changes.image_data_url = { before: existing.image_data_url || null, after: rawImg };
+        }
+        if (action === 'update') {
+          if (op?.active && String(op.active).trim()) {
+            patch.active = String(op.active).trim();
+            changes.active = { before: existing.active || null, after: patch.active };
+          }
+          if (op?.company && String(op.company).trim()) {
+            patch.company = String(op.company).trim();
+            changes.company = { before: existing.company || null, after: patch.company };
+          }
+          if (op?.name_en && String(op.name_en).trim()) {
+            patch.name_en = String(op.name_en).trim();
+            changes.name_en = { before: existing.name_en || null, after: patch.name_en };
+          }
+        }
+
+        if (Object.keys(patch).length === 0) {
+          results.push({
+            id: op?.id,
+            status: 'error',
+            message: `لا توجد حقول صالحة للتعديل على "${existing.name_ar}".`
+          });
+          continue;
+        }
+
+        try {
+          const updated = await supabaseServerFetch(
+            `/rest/v1/pharmacy_inventory?item_key=eq.${encodeURIComponent(String(existing.item_key))}`,
+            {
+              method: 'PATCH',
+              headers: { Prefer: 'return=representation' },
+              body: JSON.stringify(patch)
+            }
+          );
+          const savedRow = Array.isArray(updated) && updated[0] ? updated[0] : { ...existing, ...patch };
+          const idxLive = liveRows.findIndex((r) => String(r.item_key) === String(existing.item_key));
+          if (idxLive >= 0) liveRows[idxLive] = savedRow;
+          savedRows.push({ type: 'update', row: savedRow });
+
+          const changeLabels: string[] = [];
+          if (changes.price) changeLabels.push(`السعر: ${changes.price.before} ← ${changes.price.after} ج.م`);
+          if (changes.qty1) changeLabels.push(`الكمية: ${changes.qty1.before} ← ${changes.qty1.after}`);
+          if (changes.image_data_url) changeLabels.push('تم تحديث رابط الصورة');
+          if (changes.active) changeLabels.push('تم تحديث المادة الفعالة');
+
+          const msg = `تم تحديث "${existing.name_ar}" بنجاح (${changeLabels.join(' • ')}).`;
+          const log = pushServerAiLog({
+            action,
+            productName: String(existing.name_ar),
+            itemKey: String(existing.item_key),
+            summary: msg,
+            changes,
+            status: 'success',
+            commandText
+          });
+          createdLogs.push(log);
+          results.push({ id: op?.id, status: 'success', message: msg, savedRow });
+        } catch (err: any) {
+          const msg = `فشل تحديث "${existing.name_ar}" في Supabase: ${err?.message || err}`;
+          const log = pushServerAiLog({
+            action,
+            productName: String(existing.name_ar),
+            itemKey: String(existing.item_key),
+            summary: msg,
+            status: 'error',
+            commandText
+          });
+          createdLogs.push(log);
+          results.push({ id: op?.id, status: 'error', message: msg });
+        }
+      }
+    }
+
+    const { usingServiceRole } = getSupabaseServerConfig();
+    return res.json({
+      success: true,
+      results,
+      savedRows,
+      logs: createdLogs,
+      usingServiceRole
+    });
+  } catch (error: any) {
+    console.error('Error in /api/admin-ai/execute:', error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || 'حدث خطأ أثناء تنفيذ العمليات في Supabase.'
+    });
+  }
+});
+
+// Get recent server-side AI operation logs
+app.get('/api/admin-ai/logs', (req, res) => {
+  if (!requireOwnerRole(req, res)) return;
+  return res.json({
+    success: true,
+    logs: serverAiLogs
+  });
 });
 
 // Mount Vite middleware in development, or serve dist in production
