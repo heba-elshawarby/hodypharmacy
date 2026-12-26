@@ -636,7 +636,7 @@ app.post('/api/admin-ai/parse', async (req, res) => {
             : ''
         }`;
 
-    const allModels = ['gemini-helium', 'gemini-3.5-flash-lite'];
+    const allModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
     const availableModels = allModels.filter((m) => !isModelRateLimited(m));
     const modelsToTry = availableModels.length > 0 ? availableModels : allModels;
 
@@ -651,9 +651,9 @@ app.post('/api/admin-ai/parse', async (req, res) => {
           system_instruction: systemInstruction,
           input: userInputPayload,
           store: false,
-          generation_config: {
-            thinking_level: model === 'gemini-helium' ? 'low' : 'minimal'
-          },
+          ...(model === 'gemini-4-hydrogen'
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
           response_format: {
             type: 'text',
             mime_type: 'application/json',
@@ -1733,7 +1733,7 @@ ${excelRows && excelRows.length > 0 ? `ملف Excel مرفق (${excelRows.length
 رسالة المدير الجديدة:
 ${message || 'استورد هذه القائمة من ملف Excel'}`;
 
-    const allModels = ['gemini-helium', 'gemini-3.5-flash-lite'];
+    const allModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
     const availableModels = allModels.filter((m) => !isModelRateLimited(m));
     const modelsToTry = availableModels.length > 0 ? availableModels : allModels;
 
@@ -1748,9 +1748,9 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
           system_instruction: systemInstruction,
           input: contextPayload,
           store: false,
-          generation_config: {
-            thinking_level: model === 'gemini-helium' ? 'low' : 'minimal'
-          },
+          ...(model === 'gemini-4-hydrogen'
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
           response_format: {
             type: 'text',
             mime_type: 'application/json',

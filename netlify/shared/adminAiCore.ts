@@ -797,7 +797,7 @@ ${excelRows && excelRows.length > 0 ? `ملف Excel مرفق (${excelRows.length
 رسالة المدير الجديدة:
 ${message || 'استورد هذه القائمة من ملف Excel'}`;
 
-    const allModels = ['gemini-helium', 'gemini-3.5-flash-lite'];
+    const allModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
     const availableModels = allModels.filter((m) => !isModelRateLimited(m));
     const modelsToTry = availableModels.length > 0 ? availableModels : allModels;
 
@@ -812,9 +812,9 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
           system_instruction: systemInstruction,
           input: contextPayload,
           store: false,
-          generation_config: {
-            thinking_level: model === 'gemini-helium' ? 'low' : 'minimal'
-          },
+          ...(model === 'gemini-4-hydrogen'
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
           response_format: {
             type: 'text',
             mime_type: 'application/json',
@@ -1026,48 +1026,63 @@ export async function handleAdminAiParse(event: NetlifyEvent): Promise<NetlifyRe
       ? `ملف Excel (${excelRows.length} صف):\n${JSON.stringify(excelRows, null, 2)}`
       : `أمر المدير:\n${commandRaw}`;
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: systemInstruction,
-      input,
-      store: false,
-      generation_config: { thinking_level: 'low' },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            summary: { type: 'string' },
-            blockedActions: { type: 'array', items: { type: 'string' } },
-            operations: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  action: { type: 'string' },
-                  name_ar: { type: 'string' },
-                  name_en: { type: 'string' },
-                  price: { type: 'number' },
-                  qty1: { type: 'integer' },
-                  unit1: { type: 'string' },
-                  qty2: { type: 'integer' },
-                  unit2: { type: 'string' },
-                  image_url: { type: 'string' },
-                  active: { type: 'string' },
-                  company: { type: 'string' },
-                  barcode: { type: 'string' },
-                  code: { type: 'string' },
-                  note: { type: 'string' }
-                },
-                required: ['action', 'name_ar']
-              }
+    const parseModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+    let interaction: any = null;
+    let lastParseErr = '';
+    for (const model of parseModels) {
+      try {
+        interaction = await ai.interactions.create({
+          model,
+          system_instruction: systemInstruction,
+          input,
+          store: false,
+          ...(model === 'gemini-4-hydrogen'
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                summary: { type: 'string' },
+                blockedActions: { type: 'array', items: { type: 'string' } },
+                operations: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      action: { type: 'string' },
+                      name_ar: { type: 'string' },
+                      name_en: { type: 'string' },
+                      price: { type: 'number' },
+                      qty1: { type: 'integer' },
+                      unit1: { type: 'string' },
+                      qty2: { type: 'integer' },
+                      unit2: { type: 'string' },
+                      image_url: { type: 'string' },
+                      active: { type: 'string' },
+                      company: { type: 'string' },
+                      barcode: { type: 'string' },
+                      code: { type: 'string' },
+                      note: { type: 'string' }
+                    },
+                    required: ['action', 'name_ar']
+                  }
+                }
+              },
+              required: ['summary', 'operations', 'blockedActions']
             }
-          },
-          required: ['summary', 'operations', 'blockedActions']
-        }
+          }
+        });
+        break;
+      } catch (e: any) {
+        lastParseErr = e?.message || String(e);
       }
-    });
+    }
+    if (!interaction) {
+      return jsonResponse(502, { success: false, error: lastParseErr || 'تعذر تحليل الأمر باستخدام Gemini.' });
+    }
 
     const parsedAi = JSON.parse(interaction.output_text?.trim() || '{}');
     const blockedActions: string[] = Array.isArray(parsedAi.blockedActions) ? parsedAi.blockedActions : [];
