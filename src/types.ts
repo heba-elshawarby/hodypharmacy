@@ -212,6 +212,8 @@ export interface AiChatMessage {
   blockedActions?: string[];
   matchedProducts?: AiProductSnapshot[];
   attachmentLabel?: string;
+  filterMode?: string;
+  actionHint?: 'auto_assign_images';
 }
 
 export interface AiChatResponse {
@@ -226,6 +228,8 @@ export interface AiChatResponse {
   logs?: AiOperationLog[];
   blockedActions?: string[];
   matchedProducts?: AiProductSnapshot[];
+  filterMode?: string;
+  actionHint?: 'auto_assign_images';
   error?: string;
 }
 

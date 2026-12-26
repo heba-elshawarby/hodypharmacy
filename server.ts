@@ -1667,7 +1667,48 @@ app.post('/api/admin-ai/chat', async (req, res) => {
       const q = (Number(r.qty1) || 0) + (Number(r.qty2) || 0);
       return q > 0 && q <= 2;
     });
-    const missingImgCount = liveRows.filter((r) => !r.image_data_url || String(r.image_data_url).trim().length < 8).length;
+    const isCleanProductRow = (r: any): boolean => {
+      const name = String(r?.name_ar || r?.name_en || '').trim();
+      if (!name || name.length < 3) return false;
+      if (/[!|)]/.test(name) && !/[أ-ي]/.test(name)) return false;
+      const arLetters = (name.match(/[\u0600-\u06FF]/g) || []).length;
+      const enWords = (name.match(/[a-zA-Z]{4,}/g) || []).length;
+      return arLetters >= 3 || enWords >= 1;
+    };
+
+    const pickCleanRows = (rows: any[], limit = 8): any[] => {
+      const scored = [...rows]
+        .filter(isCleanProductRow)
+        .sort((a, b) => {
+          const aSrc = String(a.item_key || '').startsWith('source:') ? 1 : 0;
+          const bSrc = String(b.item_key || '').startsWith('source:') ? 1 : 0;
+          if (aSrc !== bSrc) return aSrc - bSrc;
+          const aScore = (Number(a.price) > 0 ? 2 : 0) + ((Number(a.qty1) || 0) > 0 ? 1 : 0);
+          const bScore = (Number(b.price) > 0 ? 2 : 0) + ((Number(b.qty1) || 0) > 0 ? 1 : 0);
+          return bScore - aScore;
+        });
+
+      const seen = new Set<string>();
+      const out: any[] = [];
+      for (const r of scored) {
+        const barcode = String(r.barcode || '').trim();
+        const code = String(r.code || '').trim();
+        const nameKey = normAr(r.name_ar || r.name_en);
+        const dupBarcode = barcode.length >= 5 && !/^0+$/.test(barcode) && seen.has(`b:${barcode}`);
+        const dupCode = code.length >= 2 && code !== '0' && seen.has(`c:${code}`);
+        const dupName = nameKey.length >= 3 && seen.has(`n:${nameKey}`);
+        if (dupBarcode || dupCode || dupName) continue;
+        if (barcode.length >= 5 && !/^0+$/.test(barcode)) seen.add(`b:${barcode}`);
+        if (code.length >= 2 && code !== '0') seen.add(`c:${code}`);
+        if (nameKey.length >= 3) seen.add(`n:${nameKey}`);
+        out.push(summarizeRowForClient(r));
+        if (out.length >= limit) break;
+      }
+      return out;
+    };
+
+    const missingImgRows = liveRows.filter((r) => !r.image_data_url || String(r.image_data_url).trim().length < 8);
+    const missingImgCount = pickCleanRows(missingImgRows, 5000).length;
 
     // Collect candidate matches for the user's message so Gemini answers with real prices/quantities
     const queryTokens = normAr(message)
@@ -1703,8 +1744,9 @@ app.post('/api/admin-ai/chat', async (req, res) => {
    - "update_qty": تعديل كمية منتج.
    - "update_image": إضافة/تغيير رابط صورة منتج.
    - "update": تعديل أكثر من حقل معاً.
-3. تأكيد أو إلغاء العمليات المعلقة عند قول المدير مثلاً «تمام نفّذ» أو «موافق» أو «احفظ» (intent = "confirm_pending") أو «إلغاء» / «بلاش» (intent = "cancel_pending").
-4. فهم التعديلات اللاحقة بالاعتماد على سياق المحادثة السابقة (مثلاً لو قال «خليه 60 بدل 45»).
+3. **تعيين صور تلقائي لجميع الأصناف التي بدون صورة مباشرة وحفظها في Supabase**: عندما يطلب المدير إضافة/تعيين/إكمال صور للأصناف التي ليس لها صور، ضع intent = "auto_assign_images" و filterMode = "missing_image"، واكتب في reply باختصار وحماس إنك هتنفذ تعيين وحفظ الصور الصيدلانية المناسبة لكل الأصناف الناقصة فوراً. **لا تقل أبداً إنك لا تستطيع فعل ذلك أو إنك مساعد نصي فقط.**
+4. تأكيد أو إلغاء العمليات المعلقة عند قول المدير مثلاً «تمام نفّذ» أو «موافق» أو «احفظ» (intent = "confirm_pending") أو «إلغاء» / «بلاش» (intent = "cancel_pending").
+5. فهم التعديلات اللاحقة بالاعتماد على سياق المحادثة السابقة (مثلاً لو قال «خليه 60 بدل 45»).
 
 قواعد أمان صارمة جداً:
 - ممنوع منعاً باتاً حذف المنتجات أو تعديل إعدادات الموقع أو كلمات المرور أو الشعار. إذا طلب المدير ذلك، ارفض بأدب داخل reply وأضف السبب في blockedActions ولا تضع أي عملية حذف في operations.
@@ -1842,19 +1884,44 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
       );
     }
 
-    const intent = String(parsed.intent || 'chat').trim();
-    const filterMode = String(parsed.filterMode || 'none').trim();
+    const rawIntent = String(parsed.intent || 'chat').trim();
+    let filterMode = String(parsed.filterMode || 'none').trim();
+    const wantsAutoImages =
+      rawIntent === 'auto_assign_images' ||
+      (!/http/i.test(message) &&
+        /(?:ضيف|أضف|اضف|حط|كمّل|كمل|زوّد|زود|عيّن|عين|اعمل|اربط|حطّ).*صور.*(?:ناقص|ملهاش|مالهاش|بدون|فاضي|كل)/i.test(message)) ||
+      /(?:صور تلقائي|تعيين صور|اكمل الصور|أكمل الصور)/i.test(message);
 
-    // Prepare product cards for query responses
+    const intent = wantsAutoImages ? 'auto_assign_images' : rawIntent;
+    if (wantsAutoImages) filterMode = 'missing_image';
+
+    // Prepare clean deduplicated product cards for query responses
     let queryProducts: any[] = [];
     if (filterMode === 'low_stock') {
-      queryProducts = lowStockRows.slice(0, 8).map(summarizeRowForClient);
+      queryProducts = pickCleanRows(lowStockRows, 8);
     } else if (filterMode === 'out_of_stock') {
-      queryProducts = liveRows.filter((r) => (Number(r.qty1) || 0) + (Number(r.qty2) || 0) <= 0).slice(0, 8).map(summarizeRowForClient);
+      queryProducts = pickCleanRows(
+        liveRows.filter((r) => (Number(r.qty1) || 0) + (Number(r.qty2) || 0) <= 0),
+        8
+      );
     } else if (filterMode === 'missing_image') {
-      queryProducts = liveRows.filter((r) => !r.image_data_url || String(r.image_data_url).trim().length < 8).slice(0, 8).map(summarizeRowForClient);
+      queryProducts = pickCleanRows(missingImgRows, 8);
     } else if (intent === 'query' || filterMode === 'search') {
       queryProducts = matchedForContext.slice(0, 8);
+    }
+
+    if (wantsAutoImages) {
+      return res.json({
+        success: true,
+        reply: 'تمام! جاري الآن تعيين صور صيدلانية مناسبة تلقائياً لكل الأصناف اللي ملهاش صور وحفظها مباشرة في Supabase...',
+        intent: 'auto_assign_images',
+        filterMode: 'missing_image',
+        actionHint: 'auto_assign_images',
+        executed: false,
+        blockedActions,
+        logs: newBlockedLogs,
+        matchedProducts: []
+      });
     }
 
     // Case 1: User confirmed pending operations inside chat ("تمام نفذ")
@@ -1942,6 +2009,7 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
       success: true,
       reply: parsed.reply,
       intent,
+      filterMode,
       executed: false,
       blockedActions,
       logs: newBlockedLogs,

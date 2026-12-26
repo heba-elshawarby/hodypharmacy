@@ -733,7 +733,48 @@ export async function handleAdminAiChat(event: NetlifyEvent): Promise<NetlifyRes
       const q = (Number(r.qty1) || 0) + (Number(r.qty2) || 0);
       return q > 0 && q <= 2;
     });
-    const missingImgCount = liveRows.filter((r) => !r.image_data_url || String(r.image_data_url).trim().length < 8).length;
+    const isCleanProductRow = (r: any): boolean => {
+      const name = String(r?.name_ar || r?.name_en || '').trim();
+      if (!name || name.length < 3) return false;
+      if (/[!|)]/.test(name) && !/[أ-ي]/.test(name)) return false;
+      const arLetters = (name.match(/[\u0600-\u06FF]/g) || []).length;
+      const enWords = (name.match(/[a-zA-Z]{4,}/g) || []).length;
+      return arLetters >= 3 || enWords >= 1;
+    };
+
+    const pickCleanRows = (rows: any[], limit = 8): any[] => {
+      const scored = [...rows]
+        .filter(isCleanProductRow)
+        .sort((a, b) => {
+          const aSrc = String(a.item_key || '').startsWith('source:') ? 1 : 0;
+          const bSrc = String(b.item_key || '').startsWith('source:') ? 1 : 0;
+          if (aSrc !== bSrc) return aSrc - bSrc;
+          const aScore = (Number(a.price) > 0 ? 2 : 0) + ((Number(a.qty1) || 0) > 0 ? 1 : 0);
+          const bScore = (Number(b.price) > 0 ? 2 : 0) + ((Number(b.qty1) || 0) > 0 ? 1 : 0);
+          return bScore - aScore;
+        });
+
+      const seen = new Set<string>();
+      const out: any[] = [];
+      for (const r of scored) {
+        const barcode = String(r.barcode || '').trim();
+        const code = String(r.code || '').trim();
+        const nameKey = normAr(r.name_ar || r.name_en);
+        const dupBarcode = barcode.length >= 5 && !/^0+$/.test(barcode) && seen.has(`b:${barcode}`);
+        const dupCode = code.length >= 2 && code !== '0' && seen.has(`c:${code}`);
+        const dupName = nameKey.length >= 3 && seen.has(`n:${nameKey}`);
+        if (dupBarcode || dupCode || dupName) continue;
+        if (barcode.length >= 5 && !/^0+$/.test(barcode)) seen.add(`b:${barcode}`);
+        if (code.length >= 2 && code !== '0') seen.add(`c:${code}`);
+        if (nameKey.length >= 3) seen.add(`n:${nameKey}`);
+        out.push(summarizeRow(r));
+        if (out.length >= limit) break;
+      }
+      return out;
+    };
+
+    const missingImgRows = liveRows.filter((r) => !r.image_data_url || String(r.image_data_url).trim().length < 8);
+    const missingImgCount = pickCleanRows(missingImgRows, 5000).length;
 
     const queryTokens = normAr(message)
       .split(' ')
@@ -768,8 +809,9 @@ export async function handleAdminAiChat(event: NetlifyEvent): Promise<NetlifyRes
 قدراتك الفعلية داخل نظام الصيدلية:
 1. الإجابة على الأسئلة والاستعلامات عن المخزون والأسعار والكميات والنواقص باستخدام الأرقام الحقيقية المرفقة من Supabase.
 2. تنفيذ أوامر إدارة المنتجات: "add", "update_price", "update_qty", "update_image", "update".
-3. تأكيد أو إلغاء العمليات المعلقة عند قول المدير مثلاً «تمام نفّذ» (intent = "confirm_pending") أو «إلغاء» (intent = "cancel_pending").
-4. فهم التعديلات اللاحقة بالاعتماد على سياق المحادثة السابقة.
+3. **تعيين صور تلقائي لجميع الأصناف التي بدون صورة مباشرة وحفظها في Supabase**: عندما يطلب المدير إضافة/تعيين/إكمال صور للأصناف التي ليس لها صور، ضع intent = "auto_assign_images" و filterMode = "missing_image"، واكتب في reply باختصار وحماس إنك هتنفذ تعيين وحفظ الصور الصيدلانية المناسبة لكل الأصناف الناقصة فوراً. **لا تقل أبداً إنك لا تستطيع فعل ذلك أو إنك مساعد نصي فقط.**
+4. تأكيد أو إلغاء العمليات المعلقة عند قول المدير مثلاً «تمام نفّذ» (intent = "confirm_pending") أو «إلغاء» (intent = "cancel_pending").
+5. فهم التعديلات اللاحقة بالاعتماد على سياق المحادثة السابقة.
 
 قواعد أمان صارمة جداً:
 - ممنوع منعاً باتاً حذف المنتجات أو تعديل إعدادات الموقع أو كلمات المرور أو الشعار. ارفض بأدب داخل reply وأضف السبب في blockedActions ولا تضع أي عملية حذف في operations.
@@ -777,7 +819,7 @@ export async function handleAdminAiChat(event: NetlifyEvent): Promise<NetlifyRes
   * لو الوضع auto: اكتب في reply أنك نفّذت/ستنفّذ المطلوب مباشرة.
   * لو الوضع preview: اكتب في reply باختصار ما فهمته وأنك عرضت له جدول المراجعة ليضغط «نفّذ الآن» أو يرد بـ «نفذ».
 - عند سؤال عن منتج أو نواقص أو صور أو عدد أصناف، استخدم الأرقام والأسماء الحقيقية المرفقة فقط ولا تخترع بيانات.
-- إذا سأل عن النواقص أو أصناف بدون صور، ضع filterMode = "low_stock" أو "out_of_stock" أو "missing_image" ليظهر له النظام بطاقات المنتجات.`;
+- إذا سأل فقط عن عرض النواقص أو أصناف بدون صور، ضع filterMode = "low_stock" أو "out_of_stock" أو "missing_image" ليظهر له النظام بطاقات المنتجات.`;
 
     const contextPayload = `إحصائيات المخزون الحية من Supabase الآن:
 - إجمالي الأصناف: ${totalCount}
@@ -900,18 +942,43 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
       );
     }
 
-    const intent = String(parsed.intent || 'chat').trim();
-    const filterMode = String(parsed.filterMode || 'none').trim();
+    const rawIntent = String(parsed.intent || 'chat').trim();
+    let filterMode = String(parsed.filterMode || 'none').trim();
+    const wantsAutoImages =
+      rawIntent === 'auto_assign_images' ||
+      (!/http/i.test(message) &&
+        /(?:ضيف|أضف|اضف|حط|كمّل|كمل|زوّد|زود|عيّن|عين|اعمل|اربط|حطّ).*صور.*(?:ناقص|ملهاش|مالهاش|بدون|فاضي|كل)/i.test(message)) ||
+      /(?:صور تلقائي|تعيين صور|اكمل الصور|أكمل الصور)/i.test(message);
+
+    const intent = wantsAutoImages ? 'auto_assign_images' : rawIntent;
+    if (wantsAutoImages) filterMode = 'missing_image';
 
     let queryProducts: any[] = [];
     if (filterMode === 'low_stock') {
-      queryProducts = lowStockRows.slice(0, 8).map(summarizeRow);
+      queryProducts = pickCleanRows(lowStockRows, 8);
     } else if (filterMode === 'out_of_stock') {
-      queryProducts = liveRows.filter((r) => (Number(r.qty1) || 0) + (Number(r.qty2) || 0) <= 0).slice(0, 8).map(summarizeRow);
+      queryProducts = pickCleanRows(
+        liveRows.filter((r) => (Number(r.qty1) || 0) + (Number(r.qty2) || 0) <= 0),
+        8
+      );
     } else if (filterMode === 'missing_image') {
-      queryProducts = liveRows.filter((r) => !r.image_data_url || String(r.image_data_url).trim().length < 8).slice(0, 8).map(summarizeRow);
+      queryProducts = pickCleanRows(missingImgRows, 8);
     } else if (intent === 'query' || filterMode === 'search') {
       queryProducts = matchedForContext.slice(0, 8);
+    }
+
+    if (wantsAutoImages) {
+      return jsonResponse(200, {
+        success: true,
+        reply: 'تمام! جاري الآن تعيين صور صيدلانية مناسبة تلقائياً لكل الأصناف اللي ملهاش صور وحفظها مباشرة في Supabase...',
+        intent: 'auto_assign_images',
+        filterMode: 'missing_image',
+        actionHint: 'auto_assign_images',
+        executed: false,
+        blockedActions,
+        logs: newBlockedLogs,
+        matchedProducts: []
+      });
     }
 
     if (intent === 'confirm_pending' && pendingOps.length > 0) {
@@ -988,6 +1055,7 @@ ${message || 'استورد هذه القائمة من ملف Excel'}`;
       success: true,
       reply: parsed.reply,
       intent,
+      filterMode,
       executed: false,
       blockedActions,
       logs: newBlockedLogs,

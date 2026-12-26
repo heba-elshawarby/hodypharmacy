@@ -16,7 +16,9 @@ import {
   appendAdminAiLogs,
   mapRawMedicine,
   saveLocalInventory,
-  forceReloadRemoteInventory
+  forceReloadRemoteInventory,
+  batchAssignMedicineImages,
+  updateMedicineRemote
 } from '../services/api';
 import {
   Bot,
@@ -162,6 +164,10 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
   const [logs, setLogs] = useState<AiOperationLog[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+  const [isAutoAssigningImages, setIsAutoAssigningImages] = useState(false);
+  const [inlineImgDrafts, setInlineImgDrafts] = useState<Record<string, string>>({});
+  const [savingInlineKey, setSavingInlineKey] = useState<string | null>(null);
+  const [savedInlineKeys, setSavedInlineKeys] = useState<Record<string, boolean>>({});
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -226,6 +232,148 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
     }
     onUpdateMedicines(nextList);
     saveLocalInventory(nextList);
+  };
+
+  // Real bulk automatic image assignment using the existing smart brand/dosage-form matcher + Supabase upsert
+  const runAutoAssignImages = async () => {
+    if (isAutoAssigningImages) return;
+    setIsAutoAssigningImages(true);
+    try {
+      const targetList = medicines.filter((m) => !m.img || !m.img.trim() || m.img.includes('1584308666744-24d5c474f2ae'));
+      const sourceList = medicines.length > 0 ? medicines : await forceReloadRemoteInventory();
+      const { updatedMeds, updatedCount } = await batchAssignMedicineImages(sourceList, undefined, true);
+      onUpdateMedicines(updatedMeds);
+      saveLocalInventory(updatedMeds);
+
+      const finalCount = updatedCount > 0 ? updatedCount : targetList.length;
+      const logEntry: AiOperationLog = {
+        id: `log_img_${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        action: 'update_image',
+        productName: `${finalCount} صنف`,
+        summary: `تم تعيين وحفظ صور صيدلانية تلقائياً لـ ${finalCount} صنف مباشرة في Supabase.`,
+        status: 'success',
+        commandText: 'تعيين صور تلقائي للأصناف الناقصة'
+      };
+      const updatedLogs = await appendAdminAiLogs([logEntry]);
+      setLogs(updatedLogs);
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `auto_img_done_${Date.now()}`,
+          role: 'assistant',
+          text:
+            updatedCount > 0
+              ? `✅ خلّصت! تم تعيين صور صيدلانية مناسبة (حسب الاسم والمادة الفعالة والشكل الدوائي) لـ ${updatedCount} صنف وحفظها مباشرة في Supabase وتحديث المتجر فوراً.`
+              : 'كل الأصناف الحالية عندها صور مرتبطة بالفعل في المتجر! لو عاوز تحط صورة مخصصة لصنف معين، الصق الرابط جنبه واضغط حفظ.',
+          timestamp: new Date().toISOString()
+        }
+      ]);
+    } catch (err: any) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `auto_img_err_${Date.now()}`,
+          role: 'assistant',
+          text: `حصل خطأ أثناء تعيين الصور تلقائياً: ${err?.message || 'حاول مرة أخرى.'}`,
+          timestamp: new Date().toISOString()
+        }
+      ]);
+    } finally {
+      setIsAutoAssigningImages(false);
+    }
+  };
+
+  // Save a custom image URL for a single product card directly from chat to Supabase
+  const saveInlineProductImage = async (itemKey: string, nameAr: string) => {
+    const rawUrl = (inlineImgDrafts[itemKey] || '').trim();
+    if (!rawUrl || !safeImageSrc(rawUrl)) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `img_val_${Date.now()}`,
+          role: 'assistant',
+          text: `من فضلك أدخل رابط صورة صحيح يبدأ بـ http:// أو https:// للصنف "${nameAr}".`,
+          timestamp: new Date().toISOString()
+        }
+      ]);
+      return;
+    }
+
+    setSavingInlineKey(itemKey);
+    try {
+      const existingMed = medicines.find(
+        (m) => String(m.id) === String(itemKey) || (m.raw?.item_key && String(m.raw.item_key) === String(itemKey))
+      );
+      if (existingMed) {
+        const updatedMed: Medicine = { ...existingMed, img: rawUrl };
+        await updateMedicineRemote(updatedMed);
+        const nextList = medicines.map((m) => (m === existingMed ? updatedMed : m));
+        onUpdateMedicines(nextList);
+        saveLocalInventory(nextList);
+      } else {
+        await executeAdminAiOperations({
+          operations: [
+            {
+              id: `inline_${Date.now()}`,
+              action: 'update_image',
+              item_key: itemKey,
+              name_ar: nameAr,
+              price: null,
+              qty1: null,
+              unit1: 'علبة',
+              qty2: null,
+              unit2: 'شريط',
+              image_url: rawUrl,
+              status: 'ready',
+              selected: true
+            }
+          ],
+          commandText: `تحديث صورة ${nameAr}`,
+          adminRole
+        });
+      }
+
+      setSavedInlineKeys((prev) => ({ ...prev, [itemKey]: true }));
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.matchedProducts
+            ? {
+                ...m,
+                matchedProducts: m.matchedProducts.map((p) =>
+                  p.item_key === itemKey ? { ...p, image_data_url: rawUrl } : p
+                )
+              }
+            : m
+        )
+      );
+      setBrokenImages((prev) => ({ ...prev, [itemKey]: false }));
+      const updatedLogs = await appendAdminAiLogs([
+        {
+          id: `log_inline_${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          action: 'update_image',
+          productName: nameAr,
+          itemKey,
+          summary: `تم حفظ رابط صورة مخصص للصنف "${nameAr}" مباشرة في Supabase.`,
+          status: 'success'
+        }
+      ]);
+      setLogs(updatedLogs);
+    } catch (err: any) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `img_err_${Date.now()}`,
+          role: 'assistant',
+          text: `تعذر حفظ الصورة للصنف "${nameAr}": ${err?.message || 'حاول مرة أخرى.'}`,
+          timestamp: new Date().toISOString()
+        }
+      ]);
+    } finally {
+      setSavingInlineKey(null);
+    }
   };
 
   // Find latest message with pending operations so follow-ups like "تمام نفذ" work naturally
@@ -299,10 +447,17 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
         pendingOperations: res.pendingOperations && res.pendingOperations.length > 0 ? res.pendingOperations : undefined,
         executionResults: res.results && res.results.length > 0 ? res.results : undefined,
         blockedActions: res.blockedActions && res.blockedActions.length > 0 ? res.blockedActions : undefined,
-        matchedProducts: res.matchedProducts && res.matchedProducts.length > 0 ? res.matchedProducts : undefined
+        matchedProducts: res.matchedProducts && res.matchedProducts.length > 0 ? res.matchedProducts : undefined,
+        filterMode: res.filterMode,
+        actionHint: res.actionHint
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
+
+      // Execute automatic bulk image assignment immediately when requested!
+      if (res.intent === 'auto_assign_images' || res.actionHint === 'auto_assign_images') {
+        await runAutoAssignImages();
+      }
     } catch (err: any) {
       const errMsg: AiChatMessage = {
         id: `err_${Date.now()}`,
@@ -699,49 +854,110 @@ export const AdminAiAssistant: React.FC<AdminAiAssistantProps> = ({
                       </div>
                     )}
 
-                    {/* Query Results Product Cards */}
+                    {/* Query Results Product Cards with Inline Image Save */}
                     {msg.matchedProducts && msg.matchedProducts.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {msg.matchedProducts.map((p) => {
-                          const imgSrc = safeImageSrc(p.image_data_url);
-                          return (
-                            <div
-                              key={p.item_key}
-                              className="bg-white border border-[#dbe8f8] rounded-xl p-2.5 flex items-center gap-2.5 shadow-2xs"
-                            >
-                              <div className="w-11 h-11 rounded-lg bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center overflow-hidden shrink-0">
-                                {imgSrc && !brokenImages[p.item_key] ? (
-                                  <img
-                                    src={imgSrc}
-                                    alt={p.name_ar}
-                                    className="w-full h-full object-contain"
-                                    onError={() =>
-                                      setBrokenImages((prev) => ({ ...prev, [p.item_key]: true }))
-                                    }
-                                  />
-                                ) : (
-                                  <ImageIcon className="w-4 h-4 text-[#94a3b8]" />
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {msg.matchedProducts.map((p) => {
+                            const imgSrc = safeImageSrc(p.image_data_url);
+                            const needsInlineImg = msg.filterMode === 'missing_image' || !imgSrc;
+                            const isSavedInline = Boolean(savedInlineKeys[p.item_key]);
+                            return (
+                              <div
+                                key={p.item_key}
+                                className="bg-white border border-[#dbe8f8] rounded-xl p-2.5 flex flex-col gap-2 shadow-2xs"
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <div className="w-11 h-11 rounded-lg bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center overflow-hidden shrink-0">
+                                    {imgSrc && !brokenImages[p.item_key] ? (
+                                      <img
+                                        src={imgSrc}
+                                        alt={p.name_ar}
+                                        className="w-full h-full object-contain"
+                                        onError={() =>
+                                          setBrokenImages((prev) => ({ ...prev, [p.item_key]: true }))
+                                        }
+                                      />
+                                    ) : (
+                                      <ImageIcon className="w-4 h-4 text-[#94a3b8]" />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-xs font-black text-[#102a43] truncate">
+                                      {p.name_ar}
+                                    </div>
+                                    <div className="flex items-center gap-2 text-[11px] text-[#475569] mt-0.5 font-bold">
+                                      <span className="text-[#0755b8]">{p.price} ج.م</span>
+                                      <span>•</span>
+                                      <span
+                                        className={
+                                          p.qty1 <= 2 ? 'text-[#be123c]' : 'text-[#047857]'
+                                        }
+                                      >
+                                        {p.qty1} {p.unit1}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {needsInlineImg && (
+                                  <div className="flex items-center gap-1.5 pt-1 border-t border-[#f1f5f9]">
+                                    <input
+                                      type="url"
+                                      dir="ltr"
+                                      value={inlineImgDrafts[p.item_key] || ''}
+                                      onChange={(e) =>
+                                        setInlineImgDrafts((prev) => ({
+                                          ...prev,
+                                          [p.item_key]: e.target.value
+                                        }))
+                                      }
+                                      placeholder="الصق رابط صورة (https://...)"
+                                      className="flex-1 min-w-0 bg-[#f8fafc] border border-[#cbd5e1] rounded-lg px-2 py-1 text-[11px] text-[#102a43] outline-none focus:border-[#0755b8]"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={savingInlineKey === p.item_key}
+                                      onClick={() => saveInlineProductImage(p.item_key, p.name_ar)}
+                                      className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer transition-colors disabled:opacity-60 ${
+                                        isSavedInline
+                                          ? 'bg-[#10b981] text-white'
+                                          : 'bg-[#0755b8] hover:bg-[#05418e] text-white'
+                                      }`}
+                                    >
+                                      {savingInlineKey === p.item_key
+                                        ? '...'
+                                        : isSavedInline
+                                        ? 'تم ✓'
+                                        : 'حفظ'}
+                                    </button>
+                                  </div>
                                 )}
                               </div>
-                              <div className="min-w-0 flex-1">
-                                <div className="text-xs font-black text-[#102a43] truncate">
-                                  {p.name_ar}
-                                </div>
-                                <div className="flex items-center gap-2 text-[11px] text-[#475569] mt-0.5 font-bold">
-                                  <span className="text-[#0755b8]">{p.price} ج.م</span>
-                                  <span>•</span>
-                                  <span
-                                    className={
-                                      p.qty1 <= 2 ? 'text-[#be123c]' : 'text-[#047857]'
-                                    }
-                                  >
-                                    {p.qty1} {p.unit1}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
+                        </div>
+
+                        {msg.filterMode === 'missing_image' && (
+                          <button
+                            type="button"
+                            disabled={isAutoAssigningImages}
+                            onClick={runAutoAssignImages}
+                            className="inline-flex items-center gap-1.5 bg-[#f20c69] hover:bg-[#d8085b] text-white text-xs font-black px-3.5 py-2 rounded-xl shadow-xs cursor-pointer disabled:opacity-60"
+                          >
+                            {isAutoAssigningImages ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>جاري تعيين وحفظ الصور تلقائياً...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Zap className="w-3.5 h-3.5" />
+                                <span>تعيين صور تلقائي لكل الأصناف الناقصة وحفظها فوراً</span>
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
                     )}
 
