@@ -9,7 +9,16 @@ import { CustomersManager } from './CustomersManager';
 import { MissingMedicinesManager } from './MissingMedicinesManager';
 import { BulkImagesActiveEditor } from './BulkImagesActiveEditor';
 import { AdminAiAssistant } from './AdminAiAssistant';
-import { getPharmacyLogo, fetchLocalCustomers, fetchRemoteCustomers, fetchMissingMedicineRequests } from '../services/api';
+import {
+  getPharmacyLogo,
+  fetchLocalCustomers,
+  fetchRemoteCustomers,
+  fetchMissingMedicineRequests,
+  fetchRealMedicineImagesBatch,
+  forceReloadRemoteInventory,
+  saveLocalInventory,
+  appendAdminAiLogs
+} from '../services/api';
 import { DEFAULT_PHARMACY_LOGO } from '../constants/logo';
 import {
   ClipboardList,
@@ -34,7 +43,9 @@ import {
   VolumeX,
   Truck,
   Image as ImageIcon,
-  Bot
+  Bot,
+  Loader2,
+  CheckCircle2
 } from 'lucide-react';
 
 interface AdminDashboardProps {
@@ -81,6 +92,165 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [soundEnabled, setSoundEnabled] = useState(true);
   const previousOrdersRef = React.useRef<Set<string>>(new Set());
   const isFirstOrdersLoadRef = React.useRef(true);
+
+  // Global real medicine box photo batch fetcher (triggered right next to Inventory tab)
+  const [imgFetchProgress, setImgFetchProgress] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+    updated: number;
+    skipped: number;
+    failed: number;
+    recentThumbs: Array<{ key: string; name: string; url: string }>;
+  } | null>(null);
+  const stopImgFetchRef = React.useRef(false);
+
+  const runGlobalBoxImageFetcher = async () => {
+    if (imgFetchProgress?.running) {
+      stopImgFetchRef.current = true;
+      return;
+    }
+    stopImgFetchRef.current = false;
+
+    const sourceList = medicines.length > 0 ? medicines : await forceReloadRemoteInventory();
+    const seenKeys = new Set<string>();
+    const targets: Array<{ item_key: string; name_ar: string; name_en?: string }> = [];
+
+    for (const m of sourceList) {
+      const itemKey = String(m.raw?.item_key || m.id || '').trim();
+      if (!itemKey || seenKeys.has(itemKey)) continue;
+      const rawUrl = String(m.raw?.image_data_url || '').trim();
+      const needsRealImg = rawUrl.length < 8 || rawUrl.includes('unsplash.com');
+      if (!needsRealImg) continue;
+      const nameAr = String(m.raw?.name_ar || m.name || '').trim();
+      const nameEn = String(m.raw?.name_en || '').trim() || undefined;
+      if (!nameAr && !nameEn) continue;
+      seenKeys.add(itemKey);
+      targets.push({ item_key: itemKey, name_ar: nameAr || nameEn || '', name_en: nameEn });
+    }
+
+    if (targets.length === 0) {
+      setImgFetchProgress({
+        running: false,
+        done: 0,
+        total: 0,
+        updated: 0,
+        skipped: 0,
+        failed: 0,
+        recentThumbs: []
+      });
+      return;
+    }
+
+    setImgFetchProgress({
+      running: true,
+      done: 0,
+      total: targets.length,
+      updated: 0,
+      skipped: 0,
+      failed: 0,
+      recentThumbs: []
+    });
+
+    const BATCH_SIZE = 8;
+    let workingList = [...sourceList];
+    let done = 0;
+    let updated = 0;
+    let skipped = 0;
+    let failed = 0;
+    let recentThumbs: Array<{ key: string; name: string; url: string }> = [];
+
+    try {
+      for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+        if (stopImgFetchRef.current) break;
+        const batch = targets.slice(i, i + BATCH_SIZE);
+
+        try {
+          const res = await fetchRealMedicineImagesBatch({
+            items: batch,
+            saveToSupabase: true,
+            adminRole
+          });
+
+          const updatesByKey = new Map<string, string>();
+          for (const r of res.results || []) {
+            done++;
+            if (r.status === 'updated' && r.image_url) {
+              updated++;
+              updatesByKey.set(r.item_key, r.image_url);
+              recentThumbs = [
+                { key: r.item_key, name: r.name_ar, url: r.image_url },
+                ...recentThumbs.filter((t) => t.key !== r.item_key)
+              ].slice(0, 14);
+            } else if (r.status === 'error') {
+              failed++;
+            } else {
+              skipped++;
+            }
+          }
+
+          if (updatesByKey.size > 0) {
+            workingList = workingList.map((m) => {
+              const key = String(m.raw?.item_key || m.id || '').trim();
+              const newUrl = updatesByKey.get(key);
+              if (!newUrl) return m;
+              return {
+                ...m,
+                img: newUrl,
+                raw: m.raw
+                  ? { ...m.raw, image_data_url: newUrl }
+                  : { item_key: key, image_data_url: newUrl }
+              };
+            });
+            onUpdateMedicines(workingList);
+            saveLocalInventory(workingList);
+          }
+        } catch {
+          done += batch.length;
+          failed += batch.length;
+        }
+
+        setImgFetchProgress({
+          running: !stopImgFetchRef.current && i + BATCH_SIZE < targets.length,
+          done,
+          total: targets.length,
+          updated,
+          skipped,
+          failed,
+          recentThumbs
+        });
+
+        if (!stopImgFetchRef.current && i + BATCH_SIZE < targets.length) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+      }
+    } finally {
+      stopImgFetchRef.current = false;
+      setImgFetchProgress({
+        running: false,
+        done,
+        total: targets.length,
+        updated,
+        skipped,
+        failed,
+        recentThumbs
+      });
+
+      if (updated > 0) {
+        await appendAdminAiLogs([
+          {
+            id: `log_global_img_${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            action: 'update_image',
+            productName: `${updated} صنف`,
+            summary: `تم جلب وحفظ ${updated} صورة علبة حقيقية مباشرة في Supabase (تخطي غير مطابق: ${skipped}، فشل: ${failed}).`,
+            status: 'success',
+            commandText: 'زر جلب صور العلب تلقائياً'
+          }
+        ]);
+      }
+    }
+  };
 
   // Synthesize clean audio chime
   const playNewOrderNotificationSound = () => {
@@ -450,6 +620,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             type="button"
+            onClick={() => void runGlobalBoxImageFetcher()}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-black transition-all whitespace-nowrap cursor-pointer border shadow-sm"
+            style={{
+              backgroundColor: imgFetchProgress?.running ? '#dc2626' : '#059669',
+              color: '#ffffff',
+              borderColor: imgFetchProgress?.running ? '#f87171' : '#34d399'
+            }}
+            title="يبحث ويجلب صور علب الأدوية المصرية الحقيقية تلقائياً ويحفظها في Supabase"
+          >
+            {imgFetchProgress?.running ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>إيقاف الجلب ({imgFetchProgress.updated} / {imgFetchProgress.done})</span>
+              </>
+            ) : (
+              <>
+                <ImageIcon className="w-4 h-4" />
+                <span>جلب صور العلب تلقائياً</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab('inventory')}
             className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all whitespace-nowrap cursor-pointer border ${
               activeTab === 'inventory'
@@ -591,6 +785,100 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </button>
         </div>
       </header>
+
+      {/* Global Real Medicine Box Image Fetch Progress Bar */}
+      {imgFetchProgress && (
+        <div className="bg-white border-b-2 border-[#059669] px-4 py-3 shadow-md relative z-30" dir="rtl">
+          <div className="max-w-7xl mx-auto space-y-2">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center gap-2">
+                {imgFetchProgress.running ? (
+                  <Loader2 className="w-4 h-4 text-[#059669] animate-spin shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
+                )}
+                <span className="text-xs sm:text-sm font-black text-[#102a43]">
+                  {imgFetchProgress.total === 0
+                    ? 'كل الأصناف عندها صور حقيقية مخصصة بالفعل!'
+                    : imgFetchProgress.running
+                    ? `جاري جلب وحفظ صور العلب الحقيقية: ${imgFetchProgress.done} / ${imgFetchProgress.total}`
+                    : `اكتمل / توقف الفحص: ${imgFetchProgress.done} / ${imgFetchProgress.total}`}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2 text-[11px] font-bold flex-wrap">
+                {imgFetchProgress.total > 0 && (
+                  <>
+                    <span className="text-[#047857] bg-[#ecfdf5] border border-[#a7f3d0] px-2 py-0.5 rounded-lg">
+                      تم حفظ: {imgFetchProgress.updated} صورة
+                    </span>
+                    <span className="text-[#92400e] bg-[#fffbeb] border border-[#fde68a] px-2 py-0.5 rounded-lg">
+                      تخطي غير مطابق: {imgFetchProgress.skipped}
+                    </span>
+                    {imgFetchProgress.failed > 0 && (
+                      <span className="text-[#be123c] bg-[#fff1f2] border border-[#fecdd3] px-2 py-0.5 rounded-lg">
+                        تعذر: {imgFetchProgress.failed}
+                      </span>
+                    )}
+                  </>
+                )}
+                {imgFetchProgress.running ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopImgFetchRef.current = true;
+                    }}
+                    className="bg-[#dc2626] hover:bg-[#b91c1c] text-white font-black px-3 py-1 rounded-lg cursor-pointer"
+                  >
+                    إيقاف مؤقت
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setImgFetchProgress(null)}
+                    className="bg-[#f1f5f9] hover:bg-[#e2e8f0] text-[#334155] font-bold px-2.5 py-1 rounded-lg cursor-pointer"
+                  >
+                    إغلاق
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {imgFetchProgress.total > 0 && (
+              <div className="w-full h-2.5 bg-[#e2e8f0] rounded-full overflow-hidden">
+                <div
+                  className="h-full transition-all duration-300"
+                  style={{
+                    width: `${Math.min(100, Math.round((imgFetchProgress.done / Math.max(1, imgFetchProgress.total)) * 100))}%`,
+                    backgroundImage: 'linear-gradient(90deg, #059669 0%, #0755b8 100%)'
+                  }}
+                />
+              </div>
+            )}
+
+            {imgFetchProgress.recentThumbs.length > 0 && (
+              <div className="flex items-center gap-2 overflow-x-auto pt-1 pb-0.5">
+                {imgFetchProgress.recentThumbs.map((t) => (
+                  <div
+                    key={t.key}
+                    className="w-16 shrink-0 bg-[#f8fafc] border border-[#cbd5e1] rounded-xl p-1 text-center"
+                    title={t.name}
+                  >
+                    <img
+                      src={t.url}
+                      alt={t.name}
+                      className="w-full h-11 object-contain rounded-lg bg-white"
+                    />
+                    <div className="text-[9px] font-bold text-[#102a43] truncate mt-0.5">
+                      {t.name}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Real-time New Order Alert Banner */}
       {newOrderAlert && (

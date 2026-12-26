@@ -2125,104 +2125,172 @@ function decodeURIComponentSafe(val: string): string {
   try { return decodeURIComponent(val); } catch { return val; }
 }
 
-const DOSAGE_CONFLICTS: Array<{ want: RegExp; reject: RegExp }> = [
-  {
-    want: /(?:syrup|syp|susp|شراب|معلق)/i,
-    reject: /(?:vaseline|petroleum\s*jelly|فازلين|cream|ointment|كريم|مرهم|soap|صابون|shampoo|شامبو|injection|ampoule|حقن|امبول)/i
-  },
-  {
-    want: /(?:tab|tabs|tablet|cap|caps|capsule|اقراص|قرص|كبسول)/i,
-    reject: /(?:vaseline|petroleum\s*jelly|فازلين|shampoo|شامبو|soap|صابون|lotion|لوشن|syrup|شراب)/i
-  },
-  {
-    want: /(?:cream|oint|gel|كريم|مرهم|جل)/i,
-    reject: /(?:syrup|شراب|tablet|tablets|اقراص|قرص|injection|ampoule|حقن|امبول|capsule|كبسول)/i
-  },
-  {
-    want: /(?:amp|vial|inj|امبول|فيال|حقن)/i,
-    reject: /(?:vaseline|فازلين|shampoo|شامبو|soap|صابون|syrup|شراب|cream|كريم)/i
+const COSMETIC_HINT_RE =
+  /(?:dove|nivea|garnier|loreal|l'oreal|maybelline|cerave|bioderma|eucerin|laroche|la\s*roche|vichy|cetaphil|neutrogena|shampoo|conditioner|perfume|deodorant|soap|body\s*wash|hand\s*wash|lotion|serum|sunscreen|spf|lip|mascara|cream\s*(?:150|200|250|100|75|50)\s*ml|beauty|شامبو|بلسم|صابون|لوشن|برفان|عطر|مزيل|واقي|سيروم|غسول)/i;
+
+const EGYPT_PHARMACY_DOMAIN_RE =
+  /(?:egypt|eg-|chefaa|vezeeta|elezaby|taypharmacies|rosheta|seif|misr|dwaprices|dawaa|borg-pharma|russkaya-apteka|aptekavhurgade|nahdi|al-dawaa|altibbi|مصر|شفا|فيزيتا|العزبي|دواء)/i;
+
+function cleanProductQueryBase(raw: string): string {
+  return String(raw || '')
+    .replace(/[\u0640]/g, '')
+    .replace(/ی/g, 'ي')
+    .replace(/ک/g, 'ك')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/^[%$#@!*+\-_/\\]+/, '')
+    .replace(/\b\d+\s*(?:tab|tabs|cap|caps|supp|amp|amps|vial|sachet|sachets|قرص|اقراص|كبسول|لبوس|امبول)\b/gi, (m) => m.replace(/^\d+\s*/, ''))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildSearchQueries(nameAr: string, nameEn?: string): string[] {
+  const cleanEn = cleanProductQueryBase(nameEn || '');
+  const cleanAr = cleanProductQueryBase(nameAr || '');
+  const isCosmetic = COSMETIC_HINT_RE.test(`${cleanEn} ${cleanAr}`);
+  const queries: string[] = [];
+  if (cleanEn && /[a-zA-Z]{3,}/.test(cleanEn)) {
+    const baseEn = cleanEn.replace(/\b(\d+)\s*(?:tab|tabs|cap|caps|supp|ml|gm|g|mg)\b/gi, '$1').trim();
+    queries.push(isCosmetic ? baseEn : `${baseEn} egypt`);
+    const shortTokens = cleanEn.split(' ').slice(0, 3).join(' ');
+    if (shortTokens && shortTokens !== cleanEn && !queries.includes(`${shortTokens} egypt`)) {
+      queries.push(isCosmetic ? shortTokens : `${shortTokens} egypt`);
+    }
   }
+  const arLetters = (cleanAr.match(/[\u0600-\u06FF]/g) || []).length;
+  if (arLetters >= 3) {
+    const arQuery = isCosmetic ? cleanAr : `${cleanAr} دواء مصر`;
+    if (!queries.includes(arQuery)) queries.push(arQuery);
+  }
+  return queries.slice(0, 3);
+}
+
+const DOSAGE_CONFLICTS: Array<{ want: RegExp; reject: RegExp }> = [
+  { want: /(?:syrup|syp|susp|شراب|معلق)/i, reject: /(?:vaseline|petroleum\s*jelly|فازلين|cream|ointment|كريم|مرهم|soap|صابون|shampoo|شامبو|injection|ampoule|حقن|امبول)/i },
+  { want: /(?:tab|tabs|tablet|cap|caps|capsule|اقراص|قرص|كبسول)/i, reject: /(?:vaseline|petroleum\s*jelly|فازلين|shampoo|شامبو|soap|صابون|lotion|لوشن)/i },
+  { want: /(?:cream|oint|gel|كريم|مرهم|جل)/i, reject: /(?:syrup|شراب|injection|ampoule|حقن|امبول|capsule|كبسول)/i },
+  { want: /(?:amp|vial|inj|امبول|فيال|حقن)/i, reject: /(?:vaseline|فازلين|shampoo|شامبو|soap|صابون|cream|كريم)/i },
+  { want: /(?:supp|لبوس|تحاميل)/i, reject: /(?:syrup|شراب|shampoo|شامبو|soap|صابون)/i }
 ];
 
 function hasDosageFormConflict(productFullName: string, resultTitle: string): boolean {
   for (const rule of DOSAGE_CONFLICTS) {
-    if (rule.want.test(productFullName) && rule.reject.test(resultTitle)) {
-      return true;
-    }
+    if (rule.want.test(productFullName) && rule.reject.test(resultTitle)) return true;
   }
   return false;
 }
 
-function matchesMedicineTitle(brandTokens: string[], resultTitle: string, resultUrl: string, productFullName: string): boolean {
-  if (brandTokens.length === 0) return false;
-  if (REJECT_IMAGE_TITLE_RE.test(resultTitle) || REJECT_IMAGE_TITLE_RE.test(resultUrl)) return false;
-  if (hasDosageFormConflict(productFullName, resultTitle)) return false;
-  const allWords = new Set([
-    ...normAr(resultTitle).split(' ').map(stripArDefinite).filter(Boolean),
-    ...normAr(decodeURIComponentSafe(resultUrl)).split(' ').map(stripArDefinite).filter(Boolean)
-  ]);
-  const primary = brandTokens[0];
-  if (primary && allWords.has(primary)) return true;
-  for (const tok of brandTokens.slice(1)) {
-    if (tok.length >= 4 && allWords.has(tok)) return true;
+function scoreImageCandidate(brandTokens: string[], resultTitle: string, resultUrl: string, productFullName: string): number {
+  if (brandTokens.length === 0) return -1;
+  if (REJECT_IMAGE_TITLE_RE.test(resultTitle) || REJECT_IMAGE_TITLE_RE.test(resultUrl)) return -1;
+  if (hasDosageFormConflict(productFullName, resultTitle)) return -1;
+  const combined = `${resultTitle} ${decodeURIComponentSafe(resultUrl)}`;
+  const allWords = new Set(normAr(combined).split(' ').map(stripArDefinite).filter(Boolean));
+  const compactCombined = normAr(combined).replace(/\s+/g, '');
+  let matchedBrand = false;
+  let score = 0;
+  const enTokens = brandTokens.filter((t) => /^[a-z0-9]+$/.test(t) && t.length >= 3);
+  const arTokens = brandTokens.filter((t) => !/^[a-z0-9]+$/.test(t) && t.length >= 3);
+  for (const tok of enTokens) {
+    if (allWords.has(tok)) { matchedBrand = true; score += 50; }
+    else if (tok.length >= 5 && compactCombined.includes(tok)) { matchedBrand = true; score += 35; }
   }
-  return false;
+  for (const tok of arTokens) {
+    if (allWords.has(tok)) { matchedBrand = true; score += 45; }
+    else if (tok.length >= 5 && compactCombined.includes(tok)) { matchedBrand = true; score += 25; }
+  }
+  if (!matchedBrand) return -1;
+  const wantSupp = /(?:supp|لبوس|تحاميل)/i.test(productFullName);
+  const wantSyrup = /(?:syrup|syp|susp|شراب|معلق)/i.test(productFullName);
+  const wantCream = /(?:cream|oint|gel|كريم|مرهم|جل)/i.test(productFullName);
+  const wantTab = /(?:tab|tabs|tablet|cap|caps|capsule|اقراص|قرص|كبسول)/i.test(productFullName);
+  if (wantSupp && /(?:supp|suppositor|свеч|لبوس)/i.test(resultTitle)) score += 30;
+  if (wantSyrup && /(?:syrup|susp|sirop|شراب|معلق)/i.test(resultTitle)) score += 30;
+  if (wantCream && /(?:cream|krem|oint|gel|كريم|مرهم|جل)/i.test(resultTitle)) score += 30;
+  if (wantTab && /(?:tab|cap|قرص|اقراص|كبسول)/i.test(resultTitle)) score += 20;
+  if (wantSupp && /(?:cream|крем|كريم|oint)/i.test(resultTitle) && !/(?:supp|suppositor|свеч|لبوس)/i.test(resultTitle)) score -= 40;
+  if (EGYPT_PHARMACY_DOMAIN_RE.test(combined)) score += 25;
+  if (enTokens[0] && new RegExp(`(?<!-)\\b${enTokens[0]}\\b`, 'i').test(resultTitle)) score += 10;
+  if (enTokens[0] && new RegExp(`bi[-\\s]?${enTokens[0]}`, 'i').test(resultTitle) && !/bi[-\s]?/i.test(productFullName)) score -= 20;
+  return score;
 }
 
-async function fetchUrlWithTimeout(url: string, init: RequestInit, timeoutMs = 5500): Promise<Response> {
+function decodeHtmlEntities(str: string): string {
+  return str.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+}
+
+async function fetchUrlWithTimeout(url: string, init: RequestInit, timeoutMs = 6500): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
+  try { return await fetch(url, { ...init, signal: controller.signal }); }
+  finally { clearTimeout(timer); }
+}
+
+async function searchYandexImages(query: string, brandTokens: string[], productFullName: string): Promise<{ imageUrl: string; title: string; score: number } | null> {
+  const res = await fetchUrlWithTimeout(
+    `https://yandex.com/images/search?text=${encodeURIComponent(query)}`,
+    {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8'
+      }
+    },
+    6500
+  );
+  if (!res.ok) return null;
+  const html = await res.text();
+  const stateMatch = html.match(/data-state="(\{[^"]*serpList[^"]*\})"/);
+  if (!stateMatch) return null;
+  let parsed: any;
+  try { parsed = JSON.parse(decodeHtmlEntities(stateMatch[1])); } catch { return null; }
+  const entities = parsed?.initialState?.serpList?.items?.entities || parsed?.serpList?.items?.entities || {};
+  let best: { imageUrl: string; title: string; score: number } | null = null;
+  for (const item of Object.values(entities).slice(0, 20) as any[]) {
+    const rawImg = String(item?.image || item?.thumb?.url || '').trim();
+    if (!rawImg) continue;
+    const thumb = rawImg.startsWith('//') ? `https:${rawImg}` : rawImg;
+    if (!thumb.startsWith('https://')) continue;
+    const title = String(item?.snippet?.title || item?.alt || '').trim();
+    const pageUrl = String(item?.snippet?.url || item?.origUrl || '').trim();
+    const score = scoreImageCandidate(brandTokens, title, pageUrl, productFullName);
+    if (score < 20) continue;
+    if (!best || score > best.score) best = { imageUrl: thumb, title, score };
   }
+  return best;
 }
 
 async function searchRealMedicineBoxImage(nameAr: string, nameEn?: string): Promise<{ imageUrl: string; title: string } | null> {
   if (!isReadableMedicineName(nameAr, nameEn)) return null;
   const brandTokens = extractBrandTokens(nameAr, nameEn);
   const productFullName = `${nameAr || ''} ${nameEn || ''}`.trim();
-  const cleanEn = String(nameEn || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
-  const cleanAr = String(nameAr || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
-  const arLetters = (cleanAr.match(/[\u0600-\u06FF]/g) || []).length;
-  const baseName = arLetters >= 3 ? cleanAr : (cleanEn || cleanAr);
-  const queries = [`${baseName} دواء مصر`];
-  if (cleanEn && cleanEn.length >= 3 && !queries[0].toLowerCase().includes(cleanEn.toLowerCase())) {
-    queries.push(`${cleanEn} egypt medicine box`);
-  }
-  const uaHeaders = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Accept-Language': 'ar-EG,ar;q=0.9,en;q=0.8'
-  };
+  const queries = buildSearchQueries(nameAr, nameEn);
   for (const query of queries) {
     try {
-      const pageRes = await fetchUrlWithTimeout(
-        `https://duckduckgo.com/?q=${encodeURIComponent(query)}&iax=images&ia=images`,
-        { headers: uaHeaders }
-      );
+      const hit = await searchYandexImages(query, brandTokens, productFullName);
+      if (hit) return { imageUrl: hit.imageUrl, title: hit.title };
+    } catch { /* try next */ }
+  }
+  const uaHeaders = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept-Language': 'ar-EG,ar;q=0.9,en;q=0.8'
+  };
+  for (const query of queries.slice(0, 1)) {
+    try {
+      const pageRes = await fetchUrlWithTimeout(`https://duckduckgo.com/?q=${encodeURIComponent(query)}&iax=images&ia=images`, { headers: uaHeaders }, 5000);
       if (!pageRes.ok) continue;
       const html = await pageRes.text();
       const vqd = (html.match(/vqd=(?:'|")?([0-9-]+)(?:'|")?/) || html.match(/vqd\s*[:=]\s*['"]([0-9-]+)['"]/))?.[1];
       if (!vqd) continue;
-      const jsonRes = await fetchUrlWithTimeout(
-        `https://duckduckgo.com/i.js?l=wt-wt&o=json&q=${encodeURIComponent(query)}&vqd=${encodeURIComponent(vqd)}&f=,,,&p=1`,
-        { headers: { ...uaHeaders, Referer: 'https://duckduckgo.com/', Accept: 'application/json, text/javascript, */*; q=0.01' } }
-      );
+      const jsonRes = await fetchUrlWithTimeout(`https://duckduckgo.com/i.js?l=wt-wt&o=json&q=${encodeURIComponent(query)}&vqd=${encodeURIComponent(vqd)}&f=,,,&p=1`, { headers: { ...uaHeaders, Referer: 'https://duckduckgo.com/', Accept: 'application/json' } }, 5000);
       if (!jsonRes.ok) continue;
       const data: any = await jsonRes.json().catch(() => null);
-      const results = Array.isArray(data?.results) ? data.results.slice(0, 12) : [];
-      for (const item of results) {
+      for (const item of (Array.isArray(data?.results) ? data.results.slice(0, 12) : [])) {
         const title = String(item?.title || '').trim();
         const rawUrl = String(item?.url || item?.image || '').trim();
         const thumb = String(item?.thumbnail || '').trim();
         if (!thumb || !thumb.startsWith('https://')) continue;
-        if (!matchesMedicineTitle(brandTokens, title, rawUrl, productFullName)) continue;
-        return { imageUrl: thumb, title };
+        if (scoreImageCandidate(brandTokens, title, rawUrl, productFullName) >= 20) return { imageUrl: thumb, title };
       }
-    } catch {
-      // try next query variant
-    }
+    } catch { /* ignore */ }
   }
   return null;
 }
